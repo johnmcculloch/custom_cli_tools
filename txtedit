@@ -8,18 +8,25 @@ Works out-of-the-box on macOS (Darwin), Ubuntu, RedHat/RHEL, and other UNIX syst
   images and styles are dropped so you can concentrate on the words. The result
   is saved next to the original as <name>.txt; the original is never modified.
 - Soft word-wrap (toggle with ^L), search (^W) and search-and-replace (^R) with
-  case-sensitivity and regular-expression toggles, undo/redo, line cut/paste,
-  go-to-line and a word count.
+  case-sensitivity and regular-expression toggles, fast delta undo/redo, line or
+  selection cut/copy/paste, go-to-line and a live O(1) word count.
+- Logical unwrapped clipboard copy (^C or mouse drag-select) and paste (^V or
+  terminal paste), using native OS clipboards (pbcopy/wl-copy/xclip/xsel) and
+  OSC 52 (works over SSH) so soft-wrapped lines never paste with fake newlines.
 - Ten colour themes (cycle with ^T), remembered in ~/.config/txtedit/theme or
   forced with the TXTEDIT_THEME environment variable (0-9).
 """
 
+import base64
 import curses
 import locale
 import os
 import re
+import shutil
+import subprocess
 import sys
 import termios
+import time
 import unicodedata
 import zipfile
 import xml.etree.ElementTree as ET
@@ -257,20 +264,139 @@ def save_document(filepath, lines, eol='\n', trailing=True):
 
 
 # --------------------------------------------------------------------------- #
+#  Clipboard & terminal mode helpers                                           #
+# --------------------------------------------------------------------------- #
+
+def _term_write(seq):
+    """Write raw control sequences directly to the real terminal stdout."""
+    out = getattr(sys, '__stdout__', None) or sys.stdout
+    try:
+        out.write(seq)
+        out.flush()
+    except Exception:
+        pass
+
+
+def set_bracketed_paste(enabled):
+    _term_write('\033[?2004h' if enabled else '\033[?2004l')
+
+
+def set_mouse_tracking(enabled):
+    # Mode 1000 (clicks/wheel) + 1002 (button-motion drag) + 1006 (SGR coords).
+    # Handled directly via CSI sequences so it works identically on macOS
+    # ncurses 5.7 and Linux ncurses 6.x, including wide (>223 col) terminals.
+    _term_write('\033[?1000h\033[?1002h\033[?1006h' if enabled
+                else '\033[?1006l\033[?1002l\033[?1000l')
+
+
+def _osc52_copy(text):
+    """Send text to the terminal's clipboard via OSC 52 (works over SSH)."""
+    try:
+        b64 = base64.b64encode(text.encode('utf-8')).decode('ascii')
+        if os.environ.get('TMUX'):
+            seq = f'\033Ptmux;\033\033]52;c;{b64}\x07\033\\'
+        else:
+            seq = f'\033]52;c;{b64}\x07'
+        _term_write(seq)
+        return True
+    except Exception:
+        return False
+
+
+def _clipboard_copy_cmds():
+    cmds = []
+    if sys.platform == 'darwin':
+        cmds.append(['pbcopy'])
+    if os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-copy'):
+        cmds.append(['wl-copy'])
+    if os.environ.get('DISPLAY'):
+        if shutil.which('xclip'):
+            cmds.append(['xclip', '-selection', 'clipboard'])
+        if shutil.which('xsel'):
+            cmds.append(['xsel', '--clipboard', '--input'])
+    if shutil.which('clip.exe'):
+        cmds.append(['clip.exe'])
+    return cmds
+
+
+def _clipboard_paste_cmds():
+    cmds = []
+    if sys.platform == 'darwin':
+        cmds.append(['pbpaste'])
+    if os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-paste'):
+        cmds.append(['wl-paste', '--no-newline'])
+    if os.environ.get('DISPLAY'):
+        if shutil.which('xclip'):
+            cmds.append(['xclip', '-selection', 'clipboard', '-o'])
+        if shutil.which('xsel'):
+            cmds.append(['xsel', '--clipboard', '--output'])
+    if shutil.which('powershell.exe'):
+        cmds.append(['powershell.exe', '-NoProfile', '-Command', 'Get-Clipboard'])
+    return cmds
+
+
+def copy_to_clipboard(text):
+    """
+    Copy `text` to the system clipboard using native OS utilities when local,
+    and OSC 52 when over SSH or when no local utility is available.
+    """
+    native_ok = False
+    data = text.encode('utf-8')
+    for cmd in _clipboard_copy_cmds():
+        try:
+            res = subprocess.run(
+                cmd, input=data,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=2, close_fds=True,
+            )
+            if res.returncode == 0:
+                native_ok = True
+                break
+        except Exception:
+            continue
+
+    is_ssh = bool(os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))
+    osc_ok = _osc52_copy(text) if (is_ssh or not native_ok) else False
+    return native_ok or osc_ok
+
+
+def paste_from_clipboard():
+    """Read plain text from the native OS clipboard, or None if unavailable."""
+    for cmd in _clipboard_paste_cmds():
+        try:
+            res = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=2, close_fds=True,
+            )
+            if res.returncode == 0:
+                raw = res.stdout.decode('utf-8', errors='replace')
+                return raw.replace('\r\n', '\n').replace('\r', '\n')
+        except Exception:
+            continue
+    return None
+
+
+# --------------------------------------------------------------------------- #
 #  Display helpers                                                             #
 # --------------------------------------------------------------------------- #
 
+_CTRL_ASCII_RE = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def is_plain_ascii(text):
+    """True if every character in `text` is printable 1-column ASCII (0x20..0x7E)."""
+    return text.isascii() and not _CTRL_ASCII_RE.search(text)
+
+
 @lru_cache(maxsize=4096)
-
-def line_stats(line):
-    """Return (word_count, char_count) for a single line (cached)."""
-    return len(line.split()), len(line)
-
 def cell_width(ch):
     """Number of terminal columns a single character occupies when displayed."""
+    o = ord(ch)
+    if 32 <= o < 127:
+        return 1
     if ch == '\t':
         return TAB_WIDTH
-    o = ord(ch)
     if o < 32 or o == 127:
         return 2                       # shown as ^X
     if unicodedata.combining(ch):
@@ -282,9 +408,11 @@ def cell_width(ch):
 
 def display_str(ch):
     """What to draw for a single character."""
+    o = ord(ch)
+    if 32 <= o < 127:
+        return ch
     if ch == '\t':
         return ' ' * TAB_WIDTH
-    o = ord(ch)
     if o < 32:
         return '^' + chr(o + 64)
     if o == 127:
@@ -293,10 +421,12 @@ def display_str(ch):
 
 
 def text_width(text):
+    if is_plain_ascii(text):
+        return len(text)
     return sum(cell_width(c) for c in text)
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=32768)
 def wrap_line(text, width):
     """
     Soft word-wrap: return a tuple of (start, end) index pairs into `text`,
@@ -307,23 +437,50 @@ def wrap_line(text, width):
     if n == 0:
         return ((0, 0),)
     width = max(1, width)
+
+    # Fast C-level path for printable ASCII lines (the overwhelming majority):
+    # every char is 1 column wide and spaces are ' ', so rfind jumps by width.
+    if is_plain_ascii(text):
+        if n <= width:
+            return ((0, n),)
+        segs = []
+        start = 0
+        while n - start > width:
+            sp = text.rfind(' ', start, start + width)
+            break_at = sp + 1 if sp != -1 else start + width
+            segs.append((start, break_at))
+            start = break_at
+        segs.append((start, n))
+        return tuple(segs)
+
     segs = []
     start = 0
     i = 0
     w = 0
+    w_after_space = 0
     last_space = -1
     while i < n:
-        cw = cell_width(text[i])
+        ch = text[i]
+        cw = cell_width(ch)
         if w + cw > width and i > start:
-            break_at = last_space + 1 if last_space >= start else i
-            segs.append((start, break_at))
-            start = break_at
-            i = start
-            w = 0
-            last_space = -1
-            continue
-        if text[i] in ' \t':
+            if last_space >= start:
+                break_at = last_space + 1
+                segs.append((start, break_at))
+                start = break_at
+                w -= w_after_space
+                last_space = -1
+                # Current char `i` still needs to be placed on the new segment:
+                if w + cw > width and i > start:
+                    segs.append((start, i))
+                    start = i
+                    w = 0
+            else:
+                segs.append((start, i))
+                start = i
+                w = 0
+        if ch in ' \t':
             last_space = i
+            w_after_space = w + cw
         w += cw
         i += 1
     segs.append((start, n))
@@ -395,13 +552,21 @@ def save_theme_index(idx):
         return False
 
 
-def show_cursor():
-    """Make the cursor visible; silently ignored on terminals that cannot."""
+def set_cursor_visible(visible):
+    """Show or hide the terminal cursor; silently ignored if unsupported."""
     try:
-        curses.curs_set(1)
+        curses.curs_set(1 if visible else 0)
     except curses.error:
         pass
 
+
+def show_cursor():
+    set_cursor_visible(True)
+
+
+# Normalized tokens for shifted selection movement keys
+S_UP, S_DOWN, S_LEFT, S_RIGHT = 'S_UP', 'S_DOWN', 'S_LEFT', 'S_RIGHT'
+S_HOME, S_END, S_PPAGE, S_NPAGE = 'S_HOME', 'S_END', 'S_PPAGE', 'S_NPAGE'
 
 ESC_SEQUENCES = {
     '[A': curses.KEY_UP, '[B': curses.KEY_DOWN, '[C': curses.KEY_RIGHT, '[D': curses.KEY_LEFT,
@@ -410,35 +575,54 @@ ESC_SEQUENCES = {
     '[1~': curses.KEY_HOME, '[4~': curses.KEY_END, '[7~': curses.KEY_HOME, '[8~': curses.KEY_END,
     '[5~': curses.KEY_PPAGE, '[6~': curses.KEY_NPAGE, '[3~': curses.KEY_DC, '[2~': curses.KEY_IC,
     'OP': curses.KEY_F1, '[11~': curses.KEY_F1,
+    # Shift + navigation (CSI 1;2X and rxvt-style sequences)
+    '[1;2A': S_UP, '[1;2B': S_DOWN, '[1;2C': S_RIGHT, '[1;2D': S_LEFT,
+    '[1;2H': S_HOME, '[1;2F': S_END, '[5;2~': S_PPAGE, '[6;2~': S_NPAGE,
+    '[a': S_UP, '[b': S_DOWN, '[c': S_RIGHT, '[d': S_LEFT,
 }
 
+CURSES_SHIFT_KEYS = {
+    getattr(curses, 'KEY_SR', -1): S_UP,
+    getattr(curses, 'KEY_SF', -1): S_DOWN,
+    getattr(curses, 'KEY_SLEFT', -1): S_LEFT,
+    getattr(curses, 'KEY_SRIGHT', -1): S_RIGHT,
+    getattr(curses, 'KEY_SHOME', -1): S_HOME,
+    getattr(curses, 'KEY_SEND', -1): S_END,
+    getattr(curses, 'KEY_SPREVIOUS', -1): S_PPAGE,
+    getattr(curses, 'KEY_SNEXT', -1): S_NPAGE,
+}
+
+KEYNAME_SHIFT_KEYS = {
+    b'kUP': S_UP, b'kDN': S_DOWN, b'kLFT': S_LEFT, b'kRIT': S_RIGHT,
+    b'kHOM': S_HOME, b'kEND': S_END, b'kPRV': S_PPAGE, b'kNXT': S_NPAGE,
+}
+
+_SGR_MOUSE_RE = re.compile(r'^\[<(\d+);(\d+);(\d+)([Mm])$')
+
 HELP_LINES = [
-    "txtedit - keyboard reference",
+    "txtedit - keyboard & mouse reference",
     "",
-    "  Arrows, PgUp/PgDn      Move (Up/Down follow wrapped rows)",
+    "  Arrows, PgUp/PgDn      Move (Up/Down follow wrapped rows; mouse wheel scrolls)",
     "  Home / End, ^A / ^E    Start / end of line",
     "  ^G                     Go to line (also 'line:col')",
     "  Enter / Tab            New line / insert a tab character",
-    "  Backspace / Delete     Delete left / right",
+    "  Backspace / Delete     Delete left / right (or delete active selection)",
     "",
-    "  ^W                     Find (search starts after the cursor)",
-    "  ^N / ^P                Find next / find previous",
-    "  ^R                     Search & replace (asks y/n/a/q per match)",
+    "  Mouse drag             Select text & auto-copy unwrapped paragraphs to clipboard",
+    "                         (double-click selects word; Option/Shift+drag for raw terminal)",
+    "  Shift + Arrows/Pg/Home Extend selection with keyboard",
+    "  ^B (or Ctrl+Space)     Toggle selection mark (^B twice = Select All; Esc clears)",
+    "  ^C / ^V                Copy selection (unwrapped!) / Paste from system clipboard",
+    "  ^K / ^U                Cut selection or line(s) / Paste cut buffer",
+    "  Alt+A / Alt+M          Select entire document / Toggle mouse tracking on or off",
+    "",
+    "  ^W  (^N / ^P)          Find (next / previous)   |   ^R   Search & replace",
     "     in the search box:  ^T toggles Case-sensitive, ^R toggles Regex",
-    "     regex replacements may use groups: \\1, \\g<name>",
+    "  ^Z / ^Y                Undo / redo              |   ^D   Detailed word/line count",
+    "  ^L                     Toggle soft word-wrap    |   ^T   Cycle colour theme (10)",
+    "  ^S / ^O                Save / Save as           |   ^X   Exit",
     "",
-    "  ^K / ^U                Cut line(s) / paste cut lines (repeat ^K to cut a block)",
-    "  ^Z / ^Y                Undo / redo",
-    "  ^L                     Toggle soft word-wrap",
-    "  ^T                     Cycle colour theme (10 schemes; remembered in ~/.config/txtedit/theme)",
-    "  ^D                     Word, character and line count",
-    "",
-    "  ^S                     Save          ^O   Save as",
-    "  ^X                     Exit (asks to save if modified)",
-    "",
-    "  .docx / .odt files are imported as plain text and saved as <name>.txt;",
-    "  the original document is never modified.",
-    "",
+    "  .docx / .odt files are imported as plain text and saved as <name>.txt.",
     "Press any key to return.",
 ]
 
@@ -448,11 +632,26 @@ class TextEditor:
         self.stdscr = stdscr
         (self.lines, self.filepath, self.converted_from,
          self.eol, self.trailing_nl, note) = load_document(filepath)
-        self.dirty = bool(self.converted_from)
+
+        self._next_state_id = 1
+        self._state_id = 0
+        self._saved_state_id = -1 if self.converted_from else 0
+        self.dirty = (self._state_id != self._saved_state_id)
+        self._in_undo_replay = False
+        self._init_stats()
 
         self.cur_line = 0
         self.cur_col = 0
         self.goal_x = None             # remembered x for vertical movement
+
+        self.sel_anchor = None         # (line, col) selection anchor, or None
+        self.mark_mode = False         # True when ^B mark is extending on plain moves
+        self.mouse_enabled = True
+        self._mouse_dragging = False
+        self._last_click = (0.0, -1, -1, 0)  # (timestamp, line, col, count)
+        self._follow_cursor = True
+        self._rendered_rows = []       # [(line_idx, seg_idx), ...] from last draw()
+        self._pending_keys = []
 
         self.top_line = 0
         self.top_seg = 0
@@ -473,10 +672,15 @@ class TextEditor:
         self.undo_stack = []
         self.redo_stack = []
 
-        self.default_status = "^S Save | ^W Find | ^R Replace | ^T Theme | ^L Wrap | ^G GoTo | F1 Help | ^X Exit"
+        self.default_status = "^S Save | ^B Mark | ^C Copy | ^V Paste | ^W Find | ^T Theme | ^L Wrap | F1 Help | ^X Exit"
         self.status_msg = note or self.default_status
 
         self.init_curses()
+
+    def _init_stats(self):
+        self._line_words = [len(l.split()) for l in self.lines]
+        self._total_words = sum(self._line_words)
+        self._total_chars = sum(len(l) for l in self.lines)
 
     # ---- curses setup -------------------------------------------------------
 
@@ -505,6 +709,9 @@ class TextEditor:
         except Exception:
             pass
 
+        set_bracketed_paste(True)
+        set_mouse_tracking(self.mouse_enabled)
+
         self.theme_idx = load_theme_index()
         self.apply_theme(self.theme_idx)
 
@@ -512,6 +719,7 @@ class TextEditor:
         """Install colour pairs for THEMES[idx] and paint the window background."""
         self.theme_idx = idx % len(THEMES)
         name, desc, text, bar, accent = THEMES[self.theme_idx]
+        self.attr_sel = curses.A_REVERSE
         if not self.has_color:
             self.attr_text = curses.A_NORMAL
             self.attr_bar = curses.A_REVERSE
@@ -564,19 +772,25 @@ class TextEditor:
 
     def seg_of_col(self, li, col):
         segs = self.segs(li)
-        for k, (s, e) in enumerate(segs):
-            if col < e:
-                return k
-        return len(segs) - 1
+        lo, hi = 0, len(segs) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if col < segs[mid][1]:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
 
     def x_of(self, li, start, col):
         return text_width(self.lines[li][start:col])
 
-    def col_from_x(self, li, k, goal):
+    def col_from_x(self, li, k, goal, for_drag=False):
         segs = self.segs(li)
         s, e = segs[k]
-        last = e if k == len(segs) - 1 else max(s, e - 1)
+        last = e if (k == len(segs) - 1 or for_drag) else max(s, e - 1)
         text = self.lines[li]
+        if is_plain_ascii(text):
+            return min(last, s + max(0, goal))
         col = s
         x = 0
         while col < last:
@@ -607,6 +821,104 @@ class TextEditor:
         n = len(self.lines)
         self.cur_line = max(0, min(self.cur_line, n - 1))
         self.cur_col = max(0, min(self.cur_col, len(self.lines[self.cur_line])))
+        if self.sel_anchor is not None:
+            al = max(0, min(self.sel_anchor[0], n - 1))
+            ac = max(0, min(self.sel_anchor[1], len(self.lines[al])))
+            self.sel_anchor = (al, ac)
+
+    # ---- selection & clipboard ----------------------------------------------
+
+    def has_selection(self):
+        return (self.sel_anchor is not None
+                and self.sel_anchor != (self.cur_line, self.cur_col))
+
+    def selection_range(self):
+        if not self.has_selection():
+            return None
+        cur = (self.cur_line, self.cur_col)
+        a = self.sel_anchor
+        return (a, cur) if a < cur else (cur, a)
+
+    def selected_text(self):
+        rng = self.selection_range()
+        if rng is None:
+            return ""
+        (sl, sc), (el, ec) = rng
+        if sl == el:
+            return self.lines[sl][sc:ec]
+        parts = [self.lines[sl][sc:]]
+        if el > sl + 1:
+            parts.extend(self.lines[sl + 1:el])
+        parts.append(self.lines[el][:ec])
+        return '\n'.join(parts)
+
+    def clear_selection(self):
+        self.sel_anchor = None
+        self.mark_mode = False
+        self._mouse_dragging = False
+
+    def select_all(self):
+        self.sel_anchor = (0, 0)
+        self.mark_mode = False
+        self.cur_line = len(self.lines) - 1
+        self.cur_col = len(self.lines[self.cur_line])
+        self.goal_x = None
+        self._follow_cursor = True
+        _, total_words, total_chars = self.doc_stats()
+        self.status_msg = f"Selected all ({total_words} words, {total_chars} chars) - ^C Copy | ^K Cut | Esc Clear"
+
+    def toggle_mark(self):
+        cur = (self.cur_line, self.cur_col)
+        if self.sel_anchor is None:
+            self.sel_anchor = cur
+            self.mark_mode = True
+            self.status_msg = "Mark set - move cursor to select, ^B again for Select All, ^C Copy, Esc Clear"
+        elif self.mark_mode and self.sel_anchor == cur:
+            self.select_all()
+        else:
+            self.clear_selection()
+            self.status_msg = "Selection cleared."
+
+    def copy_selection(self, auto_mouse=False):
+        if not self.has_selection():
+            self.status_msg = "Nothing selected (drag mouse, Shift+Arrows, or ^B to select; ^X exits)."
+            return False
+        text = self.selected_text()
+        self.cut_buffer = text.split('\n')
+        ok = copy_to_clipboard(text)
+        self.mark_mode = False
+        words = len(text.split())
+        chars = len(text)
+        if ok:
+            prefix = "Copied selection" if auto_mouse else "Copied"
+            self.status_msg = f"{prefix} to clipboard ({words} words, {chars} chars, unwrapped)."
+        else:
+            self.status_msg = f"Copied {words} words to internal buffer (^U pastes; OS clipboard unavailable)."
+        return ok
+
+    def paste_clipboard(self):
+        text = paste_from_clipboard()
+        if text is None:
+            if self.cut_buffer:
+                text = '\n'.join(self.cut_buffer)
+            else:
+                self.status_msg = "Clipboard unavailable here (use terminal paste Cmd+V / Ctrl+Shift+V)."
+                return
+        if not text:
+            self.status_msg = "Clipboard is empty."
+            return
+        self.insert_block(text, kind='paste')
+        lines_n = text.count('\n') + 1
+        self.status_msg = f"Pasted {len(text.split())} words ({lines_n} line{'s' if lines_n != 1 else ''})."
+
+    def toggle_mouse(self):
+        self.mouse_enabled = not self.mouse_enabled
+        self._mouse_dragging = False
+        set_mouse_tracking(self.mouse_enabled)
+        if self.mouse_enabled:
+            self.status_msg = "Mouse selection ON (drag to select & auto-copy unwrapped text; Alt+M toggles)."
+        else:
+            self.status_msg = "Mouse selection OFF (terminal handles mouse directly; Alt+M re-enables)."
 
     def ensure_visible(self):
         n = len(self.lines)
@@ -643,10 +955,41 @@ class TextEditor:
 
     # ---- drawing ------------------------------------------------------------
 
-    def render_row(self, y, li, k):
-        s, e = self.segs(li)[k]
+    def _line_sel_span(self, li, sel):
+        if sel is None:
+            return None, False
+        (sl, sc), (el, ec) = sel
+        if li < sl or li > el:
+            return None, False
+        cs = sc if li == sl else 0
+        ce = ec if li == el else len(self.lines[li])
+        return (cs, ce), (li < el)
+
+    def render_row(self, y, li, k, sel):
+        segs = self.segs(li)
+        s, e = segs[k]
         text = self.lines[li]
         hl = self.match if (self.match and self.match[0] == li) else None
+        sel_span, sel_nl = self._line_sel_span(li, sel)
+
+        # Highlight blank lines inside a multi-line selection
+        if s == e:
+            if sel_span is not None and sel_nl:
+                try:
+                    self.stdscr.addstr(y, 0, ' ', self.attr_sel)
+                except curses.error:
+                    pass
+            return
+
+        # Fast C-level path for unwrapped/soft-wrapped printable ASCII rows
+        # without search highlights or active selection on this line.
+        if self.wrap and hl is None and sel_span is None and is_plain_ascii(text):
+            try:
+                self.stdscr.addstr(y, 0, text[s:e], curses.A_NORMAL)
+            except curses.error:
+                pass
+            return
+
         x = 0 if self.wrap else -self.col_offset
         W = self.width
 
@@ -661,7 +1004,12 @@ class TextEditor:
             if x < 0 or x + cw > W:    # clipped (horizontal scroll / wide char at edge)
                 x += cw
                 continue
-            attr = self.attr_match if (hl and hl[1] <= idx < hl[2]) else curses.A_NORMAL
+            if hl and hl[1] <= idx < hl[2]:
+                attr = self.attr_match
+            elif sel_span and sel_span[0] <= idx < sel_span[1]:
+                attr = self.attr_sel
+            else:
+                attr = curses.A_NORMAL
             if attr != cur_attr:
                 if buf:
                     runs.append(("".join(buf), cur_attr, buf_w))
@@ -695,18 +1043,25 @@ class TextEditor:
             return
         self.update_geometry()
         self.clamp_cursor()
-        self.ensure_visible()
+        if self._follow_cursor:
+            self.ensure_visible()
+        else:
+            n = len(self.lines)
+            self.top_line = max(0, min(self.top_line, n - 1))
+            self.top_seg = max(0, min(self.top_seg, len(self.segs(self.top_line)) - 1))
 
         total_lines, total_words, total_chars = self.doc_stats()
+        sel = self.selection_range()
 
         # 1. Title bar
         mod_str = " [Modified]" if self.dirty else ""
         src = f" (from {self.converted_from})" if self.converted_from else ""
         eol = " | CRLF" if self.eol == '\r\n' else ""
+        mark_str = " | SEL" if (sel or self.mark_mode) else ""
         title = (f" txtedit | {os.path.basename(self.filepath)}{src}{mod_str}"
                  f" | Ln {self.cur_line + 1}/{total_lines}, Col {self.cur_col + 1}"
                  f" | {total_words} words, {total_chars} chars"
-                 f" | Wrap {'on' if self.wrap else 'off'}{eol} ")
+                 f" | Wrap {'on' if self.wrap else 'off'}{eol}{mark_str} ")
         try:
             self.stdscr.addstr(0, 0, title[:max_x - 1].ljust(max_x - 1), self.attr_bar | curses.A_BOLD)
         except curses.error:
@@ -716,14 +1071,17 @@ class TextEditor:
         pos = (self.top_line, self.top_seg)
         cur = (self.cur_line, self.seg_of_col(self.cur_line, self.cur_col))
         cursor_y = None
+        rendered = []
         for row in range(self.height):
             if pos is None:
                 break
             y = 1 + row
-            self.render_row(y, pos[0], pos[1])
+            rendered.append(pos)
+            self.render_row(y, pos[0], pos[1], sel)
             if pos == cur:
                 cursor_y = y
             pos = self.next_visual(pos)
+        self._rendered_rows = rendered
 
         # 3. Status line (with right-aligned permanent L / W / C badge)
         counter_badge = f" [Ln {total_lines} | Wd {total_words} | Ch {total_chars}] "
@@ -737,9 +1095,10 @@ class TextEditor:
 
         # 4. Nano-style shortcut bar
         shortcuts = [
-            ("^S", "Save"), ("^X", "Exit"), ("^W", "Find"), ("^R", "Replace"),
-            ("^T", "Theme"), ("^L", "Wrap"), ("^Z", "Undo"), ("^K", "Cut"),
-            ("^U", "Paste"), ("^G", "GoTo"), ("^O", "SaveAs"), ("F1", "Help"),
+            ("^S", "Save"), ("^X", "Exit"), ("^B", "Mark"), ("^C", "Copy"),
+            ("^V", "Paste"), ("^K", "Cut"), ("^Z", "Undo"), ("^W", "Find"),
+            ("^R", "Replace"), ("^L", "Wrap"), ("^T", "Theme"), ("^G", "GoTo"),
+            ("^O", "SaveAs"), ("F1", "Help"),
         ]
         x_pos = 0
         for key_str, desc in shortcuts:
@@ -759,10 +1118,16 @@ class TextEditor:
             x = self.x_of(self.cur_line, seg_start, self.cur_col)
             if not self.wrap:
                 x -= self.col_offset
-            try:
-                self.stdscr.move(cursor_y, max(0, min(x, max_x - 2)))
-            except curses.error:
-                pass
+            if 0 <= x <= max_x - 2:
+                set_cursor_visible(True)
+                try:
+                    self.stdscr.move(cursor_y, x)
+                except curses.error:
+                    pass
+            else:
+                set_cursor_visible(False)
+        else:
+            set_cursor_visible(False)
         self.stdscr.refresh()
 
     def show_help(self):
@@ -775,29 +1140,82 @@ class TextEditor:
             except curses.error:
                 pass
         self.stdscr.refresh()
-        self.read_key()
+        while True:
+            ch = self.read_key()
+            if ch is None:
+                continue
+            if isinstance(ch, tuple) and ch[0] == 'MOUSE':
+                # Only dismiss help on an actual primary button press, not wheel/release
+                if ch[1] == 0 and ch[4]:
+                    break
+                continue
+            break
 
-    # ---- input --------------------------------------------------------------
+    # ---- input & mouse ------------------------------------------------------
+
+    def _read_bracketed_paste(self):
+        """Read pasted characters until ESC [ 2 0 1 ~ arrives."""
+        buf = []
+        self.stdscr.timeout(50)
+        try:
+            while True:
+                try:
+                    nxt = self.stdscr.get_wch()
+                except curses.error:
+                    break
+                if isinstance(nxt, str):
+                    buf.append(nxt)
+                    if (len(buf) >= 6 and buf[-1] == '~'
+                            and buf[-6] == '\x1b'
+                            and ''.join(buf[-6:]) == '\x1b[201~'):
+                        del buf[-6:]
+                        break
+                elif nxt in (10, 13, curses.KEY_ENTER):
+                    buf.append('\n')
+        finally:
+            self.stdscr.timeout(-1)
+        text = ''.join(buf).replace('\r\n', '\n').replace('\r', '\n')
+        return ('PASTE', text)
+
+    def _normalize_special_key(self, ch):
+        if ch in CURSES_SHIFT_KEYS:
+            return CURSES_SHIFT_KEYS[ch]
+        if isinstance(ch, int) and ch >= 256:
+            try:
+                kn = curses.keyname(ch)
+                if kn in KEYNAME_SHIFT_KEYS:
+                    return KEYNAME_SHIFT_KEYS[kn]
+            except Exception:
+                pass
+        return ch
 
     def read_key(self):
         """
-        Returns an int key code for special/control keys, a str for printable
-        text (Unicode-safe), ('ALT', key) for Escape-prefixed sequences, or
-        None on a read error.
+        Returns:
+          - int or str token (e.g. 'S_UP') for special/control keys,
+          - 1-char str for printable text (Unicode-safe),
+          - ('PASTE', text) for bracketed terminal paste,
+          - ('MOUSE', btn, x0, y0, pressed) for SGR mouse events,
+          - ('ALT', key) for Escape-prefixed sequences, or
+          - None on a read error.
         """
-        try:
-            ch = self.stdscr.get_wch()
-        except curses.error:
-            return None
-        if isinstance(ch, str):
-            if len(ch) == 1:
-                o = ord(ch)
-                if o < 32 or o == 127:
-                    ch = o
+        if self._pending_keys:
+            ch = self._pending_keys.pop(0)
+        else:
+            try:
+                ch = self.stdscr.get_wch()
+            except curses.error:
+                return None
+            if isinstance(ch, str):
+                if len(ch) == 1:
+                    o = ord(ch)
+                    if o < 32 or o == 127:
+                        ch = o
+            else:
+                ch = self._normalize_special_key(ch)
         if ch == 27:
-            # Collect an Escape-prefixed sequence (Alt+key, or a CSI/SS3 key
-            # sequence that curses did not translate, e.g. when a terminal
-            # ignores application-keypad mode).
+            # Collect an Escape-prefixed sequence (Alt+key, CSI/SS3 key, SGR
+            # mouse event, or bracketed paste start '[200~').
             seq = ""
             self.stdscr.nodelay(True)
             try:
@@ -807,20 +1225,201 @@ class TextEditor:
                     except curses.error:
                         break
                     if not isinstance(nxt, str):
-                        return nxt
+                        self._pending_keys.append(self._normalize_special_key(nxt))
+                        break
+                    if len(nxt) == 1 and (ord(nxt) < 32 or ord(nxt) == 127):
+                        self._pending_keys.append(ord(nxt))
+                        break
                     seq += nxt
                     if seq[0] not in '[O':
                         break                      # Alt+<char>
                     if len(seq) >= 2 and 0x40 <= ord(nxt) <= 0x7E and nxt != '[':
                         break                      # final byte of the sequence
-                    if len(seq) > 16:
+                    if len(seq) > 32:
                         break
             finally:
                 self.stdscr.nodelay(False)
             if not seq:
                 return 27
+            if seq == '[200~':
+                return self._read_bracketed_paste()
+            m = _SGR_MOUSE_RE.match(seq)
+            if m:
+                return ('MOUSE', int(m.group(1)), int(m.group(2)) - 1,
+                        int(m.group(3)) - 1, m.group(4) == 'M')
             return ESC_SEQUENCES.get(seq, ('ALT', seq))
         return ch
+
+    def _drain_printable(self, first_ch, limit=512):
+        """
+        Batch consecutive queued printable characters into a single string so
+        fast key-repeat or non-bracketed pastes don't redraw once per char.
+        """
+        chars = [first_ch]
+        self.stdscr.nodelay(True)
+        try:
+            while len(chars) < limit:
+                try:
+                    nxt = self.stdscr.get_wch()
+                except curses.error:
+                    break
+                if isinstance(nxt, str) and len(nxt) == 1:
+                    o = ord(nxt)
+                    if o >= 32 and o != 127:
+                        chars.append(nxt)
+                        continue
+                    self._pending_keys.append(o)
+                else:
+                    self._pending_keys.append(self._normalize_special_key(nxt))
+                break
+        finally:
+            self.stdscr.nodelay(False)
+        return ''.join(chars)
+
+    def scroll_viewport(self, delta_rows):
+        top = (self.top_line, self.top_seg)
+        step_fn = self.next_visual if delta_rows > 0 else self.prev_visual
+        for _ in range(abs(delta_rows)):
+            nxt = step_fn(top)
+            if nxt is None:
+                break
+            top = nxt
+        self.top_line, self.top_seg = top
+
+    def _pos_from_screen(self, x, y, for_drag=False):
+        if not self._rendered_rows:
+            return (self.cur_line, self.cur_col)
+        if y < 1:
+            li, k = self._rendered_rows[0]
+            return (li, self.segs(li)[k][0])
+        idx = y - 1
+        if idx >= len(self._rendered_rows):
+            li, k = self._rendered_rows[-1]
+            return (li, self.segs(li)[k][1])
+        li, k = self._rendered_rows[idx]
+        goal = max(0, x if self.wrap else x + self.col_offset)
+        return (li, self.col_from_x(li, k, goal, for_drag=for_drag))
+
+    def _select_word_at(self, li, col):
+        text = self.lines[li]
+        if not text:
+            return
+        i = min(col, len(text) - 1)
+        is_word = (lambda c: c.isalnum() or c == '_')
+        pred = is_word if is_word(text[i]) else (lambda c: c.isspace()) if text[i].isspace() else None
+        if pred is None:
+            self.sel_anchor = (li, i)
+            self.cur_line, self.cur_col = li, i + 1
+            return
+        s = i
+        while s > 0 and pred(text[s - 1]):
+            s -= 1
+        e = i + 1
+        while e < len(text) and pred(text[e]):
+            e += 1
+        self.sel_anchor = (li, s)
+        self.cur_line, self.cur_col = li, e
+
+    def handle_mouse(self, btn, x, y, pressed):
+        # Wheel up (64) / wheel down (65)
+        if btn in (64, 65):
+            if pressed:
+                delta = -3 if btn == 64 else 3
+                self.scroll_viewport(delta)
+                if self._mouse_dragging:
+                    self._follow_cursor = True
+                    # Recompute rendered rows after scrolling to extend drag
+                    pos = (self.top_line, self.top_seg)
+                    rows = []
+                    for _ in range(self.height):
+                        if pos is None:
+                            break
+                        rows.append(pos)
+                        pos = self.next_visual(pos)
+                    self._rendered_rows = rows
+                    self.cur_line, self.cur_col = self._pos_from_screen(x, y, for_drag=True)
+                else:
+                    self._follow_cursor = False
+            return
+
+        base_btn = btn & 3
+        is_motion = bool(btn & 32)
+        is_shift = bool(btn & 4)
+
+        # Primary button press
+        if base_btn == 0 and pressed and not is_motion:
+            # Ignore clicks on title / status / shortcut bars unless extending
+            if (y < 1 or y > self.height) and not self.mark_mode:
+                return
+            pos = self._pos_from_screen(x, y, for_drag=False)
+            now = time.monotonic()
+            last_t, last_l, last_c, clicks = self._last_click
+            if now - last_t <= 0.4 and pos == (last_l, last_c):
+                clicks += 1
+            else:
+                clicks = 1
+            self._last_click = (now, pos[0], pos[1], clicks)
+
+            self._follow_cursor = True
+            self.goal_x = None
+            if is_shift or self.mark_mode:
+                if self.sel_anchor is None:
+                    self.sel_anchor = (self.cur_line, self.cur_col)
+                self.cur_line, self.cur_col = pos
+                self._mouse_dragging = True
+                return
+
+            if clicks == 2:
+                self.mark_mode = False
+                self._select_word_at(pos[0], pos[1])
+                self._mouse_dragging = False
+                if self.has_selection():
+                    self.copy_selection(auto_mouse=True)
+                return
+            if clicks >= 3:
+                self.mark_mode = False
+                self.sel_anchor = (pos[0], 0)
+                self.cur_line, self.cur_col = pos[0], len(self.lines[pos[0]])
+                self._mouse_dragging = False
+                if self.has_selection():
+                    self.copy_selection(auto_mouse=True)
+                return
+
+            self.mark_mode = False
+            self.cur_line, self.cur_col = pos
+            self.sel_anchor = pos
+            self._mouse_dragging = True
+            return
+
+        # Primary button drag motion
+        if is_motion and self._mouse_dragging and (base_btn == 0):
+            if y < 1:
+                self.scroll_viewport(-1)
+            elif y > self.height:
+                self.scroll_viewport(1)
+            pos = (self.top_line, self.top_seg)
+            rows = []
+            for _ in range(self.height):
+                if pos is None:
+                    break
+                rows.append(pos)
+                pos = self.next_visual(pos)
+            self._rendered_rows = rows
+            self.cur_line, self.cur_col = self._pos_from_screen(x, y, for_drag=True)
+            self._follow_cursor = True
+            self.goal_x = None
+            if self.has_selection():
+                txt = self.selected_text()
+                self.status_msg = f"Selecting... ({len(txt.split())} words, {len(txt)} chars)"
+            return
+
+        # Primary button release
+        if not pressed and self._mouse_dragging:
+            self._mouse_dragging = False
+            if self.has_selection():
+                self.copy_selection(auto_mouse=True)
+            else:
+                self.sel_anchor = None
 
     def prompt_input(self, label, initial="", extra_keys=None):
         """
@@ -847,7 +1446,13 @@ class TextEditor:
                 self.stdscr.refresh()
 
                 ch = self.read_key()
-                if ch is None or isinstance(ch, tuple):
+                if ch is None:
+                    continue
+                if isinstance(ch, tuple):
+                    if ch[0] == 'PASTE':
+                        clean = ch[1].replace('\n', ' ').replace('\t', ' ')
+                        buf[cursor:cursor] = list(clean)
+                        cursor += len(clean)
                     continue
                 if extra_keys and ch in extra_keys:
                     extra_keys[ch]()
@@ -856,6 +1461,12 @@ class TextEditor:
                     return "".join(buf)
                 elif ch in (27, 7, 3):
                     return None
+                elif ch == 22:                       # ^V paste into prompt
+                    pasted = paste_from_clipboard()
+                    if pasted:
+                        clean = pasted.replace('\n', ' ').replace('\t', ' ')
+                        buf[cursor:cursor] = list(clean)
+                        cursor += len(clean)
                 elif ch in (curses.KEY_BACKSPACE, 127, 8):
                     if cursor > 0:
                         buf.pop(cursor - 1)
@@ -876,7 +1487,7 @@ class TextEditor:
                     cursor = 0
                 elif ch == curses.KEY_RESIZE:
                     self.draw()
-                elif isinstance(ch, str):
+                elif isinstance(ch, str) and ch not in CURSES_SHIFT_KEYS.values():
                     for c in ch:
                         buf.insert(cursor, c)
                         cursor += 1
@@ -891,129 +1502,274 @@ class TextEditor:
             self.stdscr.addstr(max_y - 2, 0, f" {message}"[:max_x - 1].ljust(max_x - 1), self.attr_prompt)
         except curses.error:
             pass
+        set_cursor_visible(False)
         self.stdscr.refresh()
         while True:
             ch = self.read_key()
             if ch is None or ch == curses.KEY_RESIZE:
                 continue
             if isinstance(ch, tuple):
+                if ch[0] == 'MOUSE':
+                    continue
                 return 27
+            if isinstance(ch, str) and ch in CURSES_SHIFT_KEYS.values():
+                continue
             return ch.lower() if isinstance(ch, str) else ch
 
-    # ---- undo / redo --------------------------------------------------------
+    # ---- buffer mutations & O(1) delta undo / redo --------------------------
 
-    def snapshot(self):
-        return (list(self.lines), self.cur_line, self.cur_col)
+    def _alloc_state_id(self):
+        sid = self._next_state_id
+        self._next_state_id += 1
+        return sid
 
-    def push_undo(self, kind, coalesce=False):
-        if coalesce and kind == self.last_action and self.last_edit_line == self.cur_line:
+    def _set_line(self, idx, new_text):
+        """Update a single line, maintaining O(1) word/char totals & delta undo."""
+        old_text = self.lines[idx]
+        if old_text == new_text:
             return
-        self.undo_stack.append(self.snapshot())
-        limit = 200 if len(self.lines) < 20000 else 30
-        if len(self.undo_stack) > limit:
+        if not self._in_undo_replay and self.undo_stack:
+            ops = self.undo_stack[-1]['ops']
+            # Coalesce repeated single-line edits on the same line in O(1) space
+            if not (ops and ops[-1][0] == idx and ops[-1][1] == idx + 1
+                    and len(ops[-1][2]) == 1):
+                ops.append((idx, idx + 1, [old_text]))
+        old_w = self._line_words[idx]
+        new_w = len(new_text.split())
+        self.lines[idx] = new_text
+        self._line_words[idx] = new_w
+        self._total_words += new_w - old_w
+        self._total_chars += len(new_text) - len(old_text)
+
+    def _splice_lines(self, start, end, new_lines):
+        """Replace `self.lines[start:end]` with `new_lines`, updating stats & undo."""
+        old_slice = self.lines[start:end]
+        if not self._in_undo_replay and self.undo_stack:
+            self.undo_stack[-1]['ops'].append((start, start + len(new_lines), old_slice))
+        old_w = sum(self._line_words[start:end])
+        old_c = sum(len(l) for l in old_slice)
+        new_w_list = [len(l.split()) for l in new_lines]
+        new_w = sum(new_w_list)
+        new_c = sum(len(l) for l in new_lines)
+        self.lines[start:end] = new_lines
+        self._line_words[start:end] = new_w_list
+        self._total_words += new_w - old_w
+        self._total_chars += new_c - old_c
+
+    def begin_undo(self, kind, coalesce=False):
+        if (coalesce and self.undo_stack and kind == self.last_action
+                and self.last_edit_line == self.cur_line):
+            return
+        before_id = self._state_id
+        after_id = self._alloc_state_id()
+        self._state_id = after_id
+        self.dirty = (self._state_id != self._saved_state_id)
+        cur = (self.cur_line, self.cur_col)
+        self.undo_stack.append({
+            'restore_cursor': cur,
+            'inverse_cursor': cur,
+            'restore_state_id': before_id,
+            'inverse_state_id': after_id,
+            'ops': [],
+        })
+        if len(self.undo_stack) > 500:
             del self.undo_stack[0]
         self.redo_stack.clear()
         self.last_action = kind
         self.last_edit_line = self.cur_line
 
-    def restore(self, snap):
-        self.lines, self.cur_line, self.cur_col = list(snap[0]), snap[1], snap[2]
+    def finish_undo(self):
+        if self.undo_stack:
+            self.undo_stack[-1]['inverse_cursor'] = (self.cur_line, self.cur_col)
+        self.last_edit_line = self.cur_line
+        self.dirty = (self._state_id != self._saved_state_id)
+        self.goal_x = None
+        self._follow_cursor = True
+
+    def _apply_tx(self, tx):
+        inv_ops = []
+        self._in_undo_replay = True
+        try:
+            for start, end_after, old_lines in reversed(tx['ops']):
+                cur_slice = self.lines[start:end_after]
+                self._splice_lines(start, end_after, old_lines)
+                inv_ops.append((start, start + len(old_lines), cur_slice))
+        finally:
+            self._in_undo_replay = False
+        self.cur_line, self.cur_col = tx['restore_cursor']
+        self.clear_selection()
         self.clamp_cursor()
-        self.dirty = True
+        self._state_id = tx['restore_state_id']
+        self.dirty = (self._state_id != self._saved_state_id)
         self.last_action = None
+        self.goal_x = None
+        self._follow_cursor = True
+        return {
+            'restore_cursor': tx['inverse_cursor'],
+            'inverse_cursor': tx['restore_cursor'],
+            'restore_state_id': tx['inverse_state_id'],
+            'inverse_state_id': tx['restore_state_id'],
+            'ops': inv_ops,
+        }
 
     def undo(self):
         if not self.undo_stack:
             self.status_msg = "Nothing to undo."
             return
-        self.redo_stack.append(self.snapshot())
-        self.restore(self.undo_stack.pop())
+        self.redo_stack.append(self._apply_tx(self.undo_stack.pop()))
         self.status_msg = f"Undo ({len(self.undo_stack)} left)."
 
     def redo(self):
         if not self.redo_stack:
             self.status_msg = "Nothing to redo."
             return
-        self.undo_stack.append(self.snapshot())
-        self.restore(self.redo_stack.pop())
+        self.undo_stack.append(self._apply_tx(self.redo_stack.pop()))
         self.status_msg = "Redo."
 
     # ---- editing ------------------------------------------------------------
 
-    def insert_text(self, s):
-        self.push_undo('type', coalesce=True)
+    def _delete_selection_in_tx(self):
+        """Delete active selection inside an already-started undo transaction."""
+        rng = self.selection_range()
+        if rng is None:
+            self.clear_selection()
+            return False
+        (sl, sc), (el, ec) = rng
+        if sl == el:
+            line = self.lines[sl]
+            self._set_line(sl, line[:sc] + line[ec:])
+        else:
+            merged = self.lines[sl][:sc] + self.lines[el][ec:]
+            self._splice_lines(sl, el + 1, [merged])
+        self.cur_line, self.cur_col = sl, sc
+        self.clear_selection()
+        return True
+
+    def insert_block(self, text, kind='paste'):
+        """Insert single- or multi-line `text` at cursor (replacing selection)."""
+        if not text and not self.has_selection():
+            return
+        self.begin_undo(kind, coalesce=False)
+        self._delete_selection_in_tx()
+        parts = text.split('\n')
         line = self.lines[self.cur_line]
-        self.lines[self.cur_line] = line[:self.cur_col] + s + line[self.cur_col:]
+        before, after = line[:self.cur_col], line[self.cur_col:]
+        if len(parts) == 1:
+            self._set_line(self.cur_line, before + parts[0] + after)
+            self.cur_col += len(parts[0])
+        else:
+            new_lines = [before + parts[0]] + parts[1:-1] + [parts[-1] + after]
+            self._splice_lines(self.cur_line, self.cur_line + 1, new_lines)
+            self.cur_line += len(parts) - 1
+            self.cur_col = len(parts[-1])
+        self.finish_undo()
+
+    def insert_text(self, s):
+        if '\n' in s:
+            self.insert_block(s, kind='paste')
+            return
+        replacing = self.has_selection()
+        self.begin_undo('type', coalesce=(not replacing))
+        if replacing:
+            self._delete_selection_in_tx()
+        else:
+            self.clear_selection()
+        line = self.lines[self.cur_line]
+        self._set_line(self.cur_line, line[:self.cur_col] + s + line[self.cur_col:])
         self.cur_col += len(s)
-        self.last_edit_line = self.cur_line
-        self.dirty = True
-        self.goal_x = None
+        self.finish_undo()
 
     def newline(self):
-        self.push_undo('newline')
+        self.begin_undo('newline')
+        if self.has_selection():
+            self._delete_selection_in_tx()
+        else:
+            self.clear_selection()
         line = self.lines[self.cur_line]
-        self.lines[self.cur_line] = line[:self.cur_col]
-        self.lines.insert(self.cur_line + 1, line[self.cur_col:])
+        self._splice_lines(self.cur_line, self.cur_line + 1,
+                           [line[:self.cur_col], line[self.cur_col:]])
         self.cur_line += 1
         self.cur_col = 0
-        self.dirty = True
-        self.goal_x = None
+        self.finish_undo()
 
     def backspace(self):
+        if self.has_selection():
+            self.begin_undo('delete_sel')
+            self._delete_selection_in_tx()
+            self.finish_undo()
+            return
+        self.clear_selection()
         if self.cur_col > 0:
-            self.push_undo('backspace', coalesce=True)
+            self.begin_undo('backspace', coalesce=True)
             line = self.lines[self.cur_line]
-            self.lines[self.cur_line] = line[:self.cur_col - 1] + line[self.cur_col:]
+            self._set_line(self.cur_line, line[:self.cur_col - 1] + line[self.cur_col:])
             self.cur_col -= 1
         elif self.cur_line > 0:
-            self.push_undo('join')
+            self.begin_undo('join')
             prev = self.lines[self.cur_line - 1]
+            cur_text = self.lines[self.cur_line]
             self.cur_col = len(prev)
-            self.lines[self.cur_line - 1] = prev + self.lines.pop(self.cur_line)
+            self._splice_lines(self.cur_line - 1, self.cur_line + 1, [prev + cur_text])
             self.cur_line -= 1
         else:
             return
-        self.last_edit_line = self.cur_line
-        self.dirty = True
-        self.goal_x = None
+        self.finish_undo()
 
     def delete_char(self):
+        if self.has_selection():
+            self.begin_undo('delete_sel')
+            self._delete_selection_in_tx()
+            self.finish_undo()
+            return
+        self.clear_selection()
         line = self.lines[self.cur_line]
         if self.cur_col < len(line):
-            self.push_undo('delete', coalesce=True)
-            self.lines[self.cur_line] = line[:self.cur_col] + line[self.cur_col + 1:]
+            self.begin_undo('delete', coalesce=True)
+            self._set_line(self.cur_line, line[:self.cur_col] + line[self.cur_col + 1:])
         elif self.cur_line + 1 < len(self.lines):
-            self.push_undo('join')
-            self.lines[self.cur_line] = line + self.lines.pop(self.cur_line + 1)
+            self.begin_undo('join')
+            nxt = self.lines[self.cur_line + 1]
+            self._splice_lines(self.cur_line, self.cur_line + 2, [line + nxt])
         else:
             return
-        self.dirty = True
-        self.goal_x = None
+        self.finish_undo()
 
     def cut_line(self):
+        if self.has_selection():
+            text = self.selected_text()
+            self.cut_buffer = text.split('\n')
+            copy_to_clipboard(text)
+            self.begin_undo('cut_sel')
+            self._delete_selection_in_tx()
+            self.finish_undo()
+            self.last_action = None
+            self.status_msg = f"Cut selection ({len(text.split())} words) to clipboard & cut buffer."
+            return
+        self.clear_selection()
         if self.last_action != 'cut':
             self.cut_buffer = []
-        self.push_undo('cut', coalesce=True)
-        self.cut_buffer.append(self.lines.pop(self.cur_line))
-        if not self.lines:
-            self.lines = ['']
+        self.begin_undo('cut', coalesce=True)
+        self.cut_buffer.append(self.lines[self.cur_line])
+        if len(self.lines) == 1:
+            self._set_line(0, '')
+        else:
+            self._splice_lines(self.cur_line, self.cur_line + 1, [])
         self.cur_line = min(self.cur_line, len(self.lines) - 1)
         self.cur_col = 0
-        self.last_edit_line = self.cur_line
-        self.dirty = True
-        self.goal_x = None
-        self.status_msg = f"Cut {len(self.cut_buffer)} line(s). ^U pastes them."
+        self.finish_undo()
+        copy_to_clipboard('\n'.join(self.cut_buffer))
+        self.status_msg = f"Cut {len(self.cut_buffer)} line(s) (^U or ^V pastes)."
 
     def paste_lines(self):
         if not self.cut_buffer:
-            self.status_msg = "Cut buffer is empty (use ^K first)."
+            self.status_msg = "Cut buffer is empty (use ^K first, or ^V for system clipboard)."
             return
-        self.push_undo('paste')
-        self.lines[self.cur_line:self.cur_line] = list(self.cut_buffer)
+        self.clear_selection()
+        self.begin_undo('paste')
+        self._splice_lines(self.cur_line, self.cur_line, list(self.cut_buffer))
         self.cur_line += len(self.cut_buffer)
         self.cur_col = 0
-        self.dirty = True
-        self.goal_x = None
+        self.finish_undo()
         self.status_msg = f"Pasted {len(self.cut_buffer)} line(s)."
 
     # ---- movement -----------------------------------------------------------
@@ -1070,10 +1826,13 @@ class TextEditor:
         if not m:
             self.status_msg = "Enter a line number, e.g. 42 or 42:7."
             return
+        if not self.mark_mode:
+            self.clear_selection()
         self.cur_line = max(0, min(int(m.group(1)) - 1, len(self.lines) - 1))
         col = int(m.group(2)) - 1 if m.group(2) else 0
         self.cur_col = max(0, min(col, len(self.lines[self.cur_line])))
         self.goal_x = None
+        self._follow_cursor = True
         self.status_msg = f"Line {self.cur_line + 1}."
 
     # ---- search & replace ---------------------------------------------------
@@ -1165,8 +1924,11 @@ class TextEditor:
 
         if res:
             li, s, e, wrapped = res
+            if not self.mark_mode:
+                self.clear_selection()
             self.cur_line, self.cur_col = li, s
             self.goal_x = None
+            self._follow_cursor = True
             self.match = (li, s, e)
             shown = self.search_query if len(self.search_query) < 30 else self.search_query[:27] + "..."
             self.status_msg = f"Found '{shown}' at line {li + 1}, col {s + 1}" + (" (wrapped around)" if wrapped else "")
@@ -1187,6 +1949,7 @@ class TextEditor:
             self.status_msg = "Replace cancelled."
             return
         self.replace_text = rep
+        self.clear_selection()
 
         n = len(self.lines)
         start_line, start_col = self.cur_line, self.cur_col
@@ -1217,10 +1980,13 @@ class TextEditor:
                 except (re.error, IndexError, KeyError) as e:
                     self.status_msg = f"Bad replacement: {e}"
                     self.match = None
+                    if pushed:
+                        self.finish_undo()
                     return
                 empty = (m.end() == m.start())
                 if not replace_all:
                     self.cur_line, self.cur_col = li, m.start()
+                    self._follow_cursor = True
                     self.match = (li, m.start(), m.end())
                     ans = self.ask_key(f"Replace this match? [y]es [n]o [a]ll [q]uit   ({count} replaced so far)")
                     if ans in ('q', 27, 3, 24):
@@ -1232,46 +1998,46 @@ class TextEditor:
                         pos = m.end() + (1 if empty else 0)
                         continue
                 if not pushed:
-                    self.push_undo('replace')
+                    self.cur_line, self.cur_col = start_line, start_col
+                    self.begin_undo('replace')
                     pushed = True
-                self.lines[li] = text[:m.start()] + new + text[m.end():]
-                self.dirty = True
+                self._set_line(li, text[:m.start()] + new + text[m.end():])
                 count += 1
                 self.cur_line, self.cur_col = li, m.start() + len(new)
                 pos = m.start() + len(new) + (1 if empty else 0)
                 if limit is not None:
                     limit += len(new) - (m.end() - m.start())
 
+        if pushed:
+            self.finish_undo()
+            self.last_action = None
         self.match = None
         self.goal_x = None
+        self._follow_cursor = True
         self.status_msg = f"Replaced {count} occurrence(s)." + (" Stopped." if aborted else "")
 
     # ---- misc commands ------------------------------------------------------
 
     def word_count(self):
-        words = sum(len(l.split()) for l in self.lines)
-        chars = sum(len(l) for l in self.lines) + max(0, len(self.lines) - 1)
-        nonblank = sum(1 for l in self.lines if l.strip())
-        self.status_msg = (f"{words} words | {chars} characters | {len(self.lines)} lines "
-                           f"({nonblank} non-blank)")
+        total_lines, words, chars = self.doc_stats()
+        nonblank = sum(1 for w in self._line_words if w > 0)
+        msg = f"{words} words | {chars} characters | {total_lines} lines ({nonblank} non-blank)"
+        if self.has_selection():
+            sel_txt = self.selected_text()
+            msg = f"Selection: {len(sel_txt.split())} words, {len(sel_txt)} chars | Doc: " + msg
+        self.status_msg = msg
 
     def doc_stats(self):
-        """Return (lines, words, chars) using cached per-line stats."""
-        words = 0
-        chars = 0
-        for l in self.lines:
-            w, c = line_stats(l)
-            words += w
-            chars += c
+        """Return (lines, words, chars) in O(1) using incremental totals."""
         total_lines = len(self.lines)
-        chars += max(0, total_lines - 1)  # include newline characters
-        return total_lines, words, chars
+        return total_lines, self._total_words, self._total_chars + max(0, total_lines - 1)
 
     def toggle_wrap(self):
         self.wrap = not self.wrap
         self.top_seg = 0
         self.col_offset = 0
         self.goal_x = None
+        self._follow_cursor = True
         self.status_msg = f"Word-wrap {'on' if self.wrap else 'off'}."
 
     def save_prompt(self, quick=False):
@@ -1286,6 +2052,7 @@ class TextEditor:
             saved = save_document(target, self.lines, self.eol, self.trailing_nl)
             redirected = (saved != target)
             self.filepath = saved
+            self._saved_state_id = self._state_id
             self.dirty = False
             self.converted_from = None
             self.status_msg = f"Saved {len(self.lines)} lines to '{self.filepath}'."
@@ -1298,47 +2065,115 @@ class TextEditor:
 
     # ---- main loop ----------------------------------------------------------
 
+    def _nav(self, move_fn, collapse_dir=0):
+        """Execute an unshifted cursor move, respecting `mark_mode` / selection."""
+        self._follow_cursor = True
+        self.last_action = None
+        if not self.mark_mode and self.sel_anchor is not None:
+            rng = self.selection_range()
+            self.clear_selection()
+            if rng is not None and collapse_dir != 0:
+                self.cur_line, self.cur_col = rng[0] if collapse_dir < 0 else rng[1]
+                self.goal_x = None
+                return
+        move_fn()
+
+    def _shift_nav(self, move_fn):
+        """Execute a Shift+Arrow/Home/End/Page selection move."""
+        self._follow_cursor = True
+        self.last_action = None
+        if self.sel_anchor is None:
+            self.sel_anchor = (self.cur_line, self.cur_col)
+        move_fn()
+
     def run(self):
         while True:
             self.draw()
             ch = self.read_key()
-            if ch is None or isinstance(ch, tuple) or ch == curses.KEY_RESIZE:
+            if ch is None or ch == curses.KEY_RESIZE:
+                continue
+
+            if isinstance(ch, tuple):
+                kind = ch[0]
+                if kind == 'MOUSE':
+                    self.handle_mouse(ch[1], ch[2], ch[3], ch[4])
+                elif kind == 'PASTE':
+                    self.match = None
+                    if ch[1]:
+                        self.insert_block(ch[1], kind='paste')
+                        n_ln = ch[1].count('\n') + 1
+                        self.status_msg = f"Pasted {len(ch[1].split())} words ({n_ln} line{'s' if n_ln != 1 else ''})."
+                elif kind == 'ALT':
+                    alt_k = ch[1]
+                    if alt_k in ('a', 'A'):
+                        self.select_all()
+                    elif alt_k in ('c', 'C'):
+                        if not self.has_selection():
+                            self.select_all()
+                        self.copy_selection()
+                    elif alt_k in ('m', 'M'):
+                        self.toggle_mouse()
                 continue
 
             keep_match = ch in (14, 16)
             if not keep_match:
                 self.match = None
 
-            # Navigation
-            if ch == curses.KEY_UP:
-                self.move_up()
-                self.last_action = None
+            # Esc clears selection / mark
+            if ch == 27:
+                if self.sel_anchor is not None or self.mark_mode:
+                    self.clear_selection()
+                    self.status_msg = "Selection cleared."
+                continue
+
+            # Shifted selection navigation
+            if ch == S_UP:
+                self._shift_nav(self.move_up)
+            elif ch == S_DOWN:
+                self._shift_nav(self.move_down)
+            elif ch == S_LEFT:
+                self._shift_nav(self.move_left)
+            elif ch == S_RIGHT:
+                self._shift_nav(self.move_right)
+            elif ch == S_PPAGE:
+                self._shift_nav(lambda: self.page(-1))
+            elif ch == S_NPAGE:
+                self._shift_nav(lambda: self.page(+1))
+            elif ch == S_HOME:
+                self._shift_nav(lambda: (setattr(self, 'cur_col', 0), setattr(self, 'goal_x', None)))
+            elif ch == S_END:
+                self._shift_nav(lambda: (setattr(self, 'cur_col', len(self.lines[self.cur_line])), setattr(self, 'goal_x', None)))
+
+            # Plain navigation
+            elif ch == curses.KEY_UP:
+                self._nav(self.move_up)
             elif ch == curses.KEY_DOWN:
-                self.move_down()
-                self.last_action = None
+                self._nav(self.move_down)
             elif ch == curses.KEY_LEFT:
-                self.move_left()
-                self.last_action = None
+                self._nav(self.move_left, collapse_dir=-1)
             elif ch == curses.KEY_RIGHT:
-                self.move_right()
-                self.last_action = None
+                self._nav(self.move_right, collapse_dir=+1)
             elif ch == curses.KEY_PPAGE:
-                self.page(-1)
-                self.last_action = None
+                self._nav(lambda: self.page(-1))
             elif ch == curses.KEY_NPAGE:
-                self.page(+1)
-                self.last_action = None
+                self._nav(lambda: self.page(+1))
             elif ch in (curses.KEY_HOME, 1):           # Home / ^A
-                self.cur_col = 0
-                self.goal_x = None
-                self.last_action = None
+                self._nav(lambda: (setattr(self, 'cur_col', 0), setattr(self, 'goal_x', None)))
             elif ch in (curses.KEY_END, 5):            # End / ^E
-                self.cur_col = len(self.lines[self.cur_line])
-                self.goal_x = None
-                self.last_action = None
+                self._nav(lambda: (setattr(self, 'cur_col', len(self.lines[self.cur_line])), setattr(self, 'goal_x', None)))
             elif ch == 7:                              # ^G
                 self.goto_line()
                 self.last_action = None
+
+            # Selection & clipboard
+            elif ch in (2, 0):                         # ^B or Ctrl+Space (^@)
+                self.toggle_mark()
+                self.last_action = None
+            elif ch == 3:                              # ^C Copy selection
+                self.copy_selection()
+                self.last_action = None
+            elif ch == 22:                             # ^V Paste clipboard
+                self.paste_clipboard()
 
             # Editing
             elif ch in (10, 13, curses.KEY_ENTER):
@@ -1385,7 +2220,7 @@ class TextEditor:
                 self.word_count()
             elif ch == curses.KEY_F1:
                 self.show_help()
-            elif ch in (24, 3):                        # ^X / ^C
+            elif ch == 24:                             # ^X Exit
                 if self.dirty:
                     ans = self.prompt_input("Save modified text before exiting? (y/n/Esc)", "y")
                     if ans is None:
@@ -1399,9 +2234,9 @@ class TextEditor:
                 else:
                     break
 
-            # Plain text (including non-ASCII)
+            # Plain text (including non-ASCII) — drain queued burst before draw
             elif isinstance(ch, str):
-                self.insert_text(ch)
+                self.insert_text(self._drain_printable(ch))
 
 
 def main():
@@ -1419,7 +2254,11 @@ def main():
         pass
 
     try:
-        curses.wrapper(lambda stdscr: TextEditor(stdscr, filepath).run())
+        try:
+            curses.wrapper(lambda stdscr: TextEditor(stdscr, filepath).run())
+        finally:
+            set_mouse_tracking(False)
+            set_bracketed_paste(False)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
