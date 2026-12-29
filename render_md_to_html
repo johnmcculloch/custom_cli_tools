@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# render_md_to_html - render Markdown (.md / .Rmd) to a single self-contained HTML file
+#                     (or .docx / .pdf) using rmarkdown, ready to email to anyone.
+#
+# Install:  cp render_md_to_html ~/bin/ && chmod +x ~/bin/render_md_to_html
+#           (make sure ~/bin is on your $PATH)
+
+set -euo pipefail
+prog=$(basename "$0")
+
+usage() {
+  cat <<EOF
+Usage: $prog [options] file.md [file2.md ...]
+
+Renders each file next to the original (same name, new extension).
+
+Options:
+  -f FORMAT   html (default), docx, or pdf (pdf needs LaTeX, e.g. tinytex)
+  -t          add a table of contents (floating sidebar in HTML)
+  -o DIR      write output to DIR instead of beside the input
+  -O          open the result when done (macOS 'open' / Linux 'xdg-open')
+  -h          show this help
+
+Examples:
+  $prog JAMS_Biowulf_installation_guide.md
+  $prog -t -O JAMS_Biowulf_installation_guide.md
+  $prog -f docx notes.md          # Word version, e.g. for tracked-changes review
+  $prog -o ~/to_send *.md
+EOF
+}
+
+die() { echo "$prog: error: $*" >&2; exit 1; }
+
+fmt=html; toc=FALSE; outdir=""; open_after=false
+while getopts ":f:o:tOh" opt; do
+  case $opt in
+    f) fmt=$OPTARG ;;
+    o) outdir=$OPTARG ;;
+    t) toc=TRUE ;;
+    O) open_after=true ;;
+    h) usage; exit 0 ;;
+    :) die "option -$OPTARG needs an argument" ;;
+    \?) echo "$prog: error: unknown option -$OPTARG" >&2; usage >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+[[ $# -ge 1 ]] || { usage >&2; exit 2; }
+
+case $fmt in
+  html)      rfmt=html_document ;;
+  docx|word) rfmt=word_document ;;
+  pdf)       rfmt=pdf_document ;;
+  *) die "unknown format '$fmt' (use html, docx, or pdf)" ;;
+esac
+
+command -v Rscript >/dev/null 2>&1 || die "Rscript not found on PATH (on Biowulf: module load R)"
+for f in "$@"; do [[ -f $f ]] || die "no such file: $f"; done
+if [[ -n $outdir ]]; then mkdir -p "$outdir"; outdir=$(cd "$outdir" && pwd); fi
+
+# R code is kept in a quoted heredoc and filenames are passed as arguments,
+# so spaces/quotes in filenames can't break the R expression.
+rcode=$(cat <<'REOF'
+a      <- commandArgs(trailingOnly = TRUE)
+rfmt   <- a[1]; toc <- as.logical(a[2]); outdir <- a[3]
+files  <- a[-(1:3)]
+
+if (!requireNamespace("rmarkdown", quietly = TRUE))
+  stop("R package 'rmarkdown' is not installed: install.packages('rmarkdown')", call. = FALSE)
+if (!rmarkdown::pandoc_available())
+  stop("pandoc not found. macOS: 'brew install pandoc' (or set RSTUDIO_PANDOC); Biowulf: 'module load pandoc'", call. = FALSE)
+
+make_fmt <- function() switch(rfmt,
+  html_document = rmarkdown::html_document(toc = toc, toc_float = toc, self_contained = TRUE),
+  word_document = rmarkdown::word_document(toc = toc),
+  pdf_document  = rmarkdown::pdf_document(toc = toc))
+
+for (f in files) {
+  out <- rmarkdown::render(f,
+                           output_format = make_fmt(),
+                           output_dir    = if (nzchar(outdir)) outdir else NULL,
+                           quiet         = TRUE)
+  cat(normalizePath(out), "\n", sep = "")
+}
+REOF
+)
+
+# Rscript prints one output path per line (written to bash-3.2-safe form for macOS)
+outputs=$(Rscript --vanilla -e "$rcode" "$rfmt" "$toc" "$outdir" "$@") \
+  || die "rendering failed (see R messages above)"
+
+while IFS= read -r o; do
+  [[ -n $o ]] || continue
+  echo "wrote: $o"
+  if $open_after; then
+    if command -v open >/dev/null 2>&1; then open "$o"
+    elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$o"
+    else echo "$prog: warning: no 'open'/'xdg-open' to open $o" >&2
+    fi
+  fi
+done <<< "$outputs"
