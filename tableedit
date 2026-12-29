@@ -2,7 +2,8 @@
 """
 tableedit - A zero-dependency, nano-style terminal TSV/CSV/XLSX table editor.
 Works out-of-the-box on macOS (Darwin), Ubuntu, RedHat/RHEL, and other UNIX systems.
-Includes built-in R-friendly data cleaning (whitespace trimming, header sanitization, integer coercion).
+Includes built-in R-friendly data cleaning (whitespace trimming, header sanitization, integer coercion),
+category row coloring, non-destructive row filtering, column pinning, and a full-row inspector.
 Detects Excel date columns and renders them as YYYY-MM-DD text.
 """
 
@@ -342,7 +343,7 @@ class TableEditor:
         self.cur_row = 1 if len(self.rows) > 1 else 0
         self.cur_col = 0
 
-        self.row_offset = 1
+        self.row_offset = 0
         self.col_offset = 0
 
         if from_xlsx:
@@ -361,11 +362,16 @@ class TableEditor:
                     f"Target: '{os.path.basename(self.filepath)}' (t: Trim | h: Clean Header | ^S: Save)"
                 )
         else:
-            self.status_msg = "Enter/e: Edit | t: Trim Spaces | h: R-Clean Header | ^O/s: SaveAs | ^S/S: QuickSave | ^X/q: Quit"
+            self.status_msg = "Enter/e: Edit | c/C: Color | g/G: Filter | p/P: Pin | ?: Help | ^X/q: Quit"
 
         self.search_query = ""
         self.max_col_width = 32
         self.min_col_width = 8
+        self.color_col = None
+        self.filter_col = None
+        self.filter_val = None
+        self.pinned_cols = []
+        self.category_pairs = []
 
         self.init_curses()
 
@@ -394,41 +400,197 @@ class TableEditor:
         curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_WHITE)   # Nano Shortcut Keys
         curses.init_pair(7, curses.COLOR_RED, -1)                     # Date [D] marker
 
+        self.category_pairs = []
+        if curses.COLORS >= 256 and curses.COLOR_PAIRS >= 24:
+            # Distinct muted dark backgrounds with crisp white text for readable full-row bands
+            bg_palette = [24, 22, 53, 58, 52, 23, 94, 60, 238, 89]
+            for idx, bg in enumerate(bg_palette):
+                pair_id = 10 + idx
+                try:
+                    curses.init_pair(pair_id, 255, bg)
+                    self.category_pairs.append(curses.color_pair(pair_id))
+                except curses.error:
+                    break
+        else:
+            # 8/16-color terminal fallback: distinct foreground colors on default background
+            fg_palette = [
+                curses.COLOR_CYAN,
+                curses.COLOR_YELLOW,
+                curses.COLOR_MAGENTA,
+                curses.COLOR_GREEN,
+                curses.COLOR_RED,
+                curses.COLOR_BLUE,
+            ]
+            for idx, fg in enumerate(fg_palette):
+                pair_id = 10 + idx
+                try:
+                    curses.init_pair(pair_id, fg, -1)
+                    self.category_pairs.append(curses.color_pair(pair_id))
+                except curses.error:
+                    break
+
+    def get_usable_rows(self, max_y):
+        extra = 1 if self.color_col is not None else 0
+        return max(1, max_y - 5 - extra)
+
+    def get_scrollable_cols(self):
+        return [c for c in range(len(self.rows[0])) if c not in self.pinned_cols]
+
+    def get_display_col_order(self):
+        return list(self.pinned_cols) + self.get_scrollable_cols()
+
+    def build_category_map(self):
+        if self.color_col is None or not self.category_pairs:
+            return {}
+        if self.color_col < 0 or self.color_col >= len(self.rows[0]):
+            return {}
+        cat_map = {}
+        for r_idx in range(1, len(self.rows)):
+            val = str(self.rows[r_idx][self.color_col])
+            if val not in cat_map:
+                cat_map[val] = self.category_pairs[len(cat_map) % len(self.category_pairs)]
+        return cat_map
+
+    def resolve_column(self, query):
+        q = str(query).strip()
+        if not q or q.lower() in ('off', 'none', 'reset', 'clear', '0'):
+            return 'CLEAR'
+
+        headers = [str(h) for h in self.rows[0]]
+        for idx, h in enumerate(headers):
+            if h == q:
+                return idx
+        q_lower = q.lower()
+        for idx, h in enumerate(headers):
+            if h.lower() == q_lower:
+                return idx
+        if q.isdigit():
+            col_num = int(q)
+            if 1 <= col_num <= len(headers):
+                return col_num - 1
+        for idx, h in enumerate(headers):
+            if h.lower().startswith(q_lower):
+                return idx
+        for idx, h in enumerate(headers):
+            if q_lower in h.lower():
+                return idx
+        return None
+
+    def compute_pinned_layout(self, usable_width, col_widths, has_scrollable):
+        if not self.pinned_cols:
+            return [], 0
+        min_scroll_reserve = min(12, max(4, usable_width // 3)) if has_scrollable else 0
+        max_pinned_w = max(0, usable_width - min_scroll_reserve)
+        vis_pinned = []
+        used_w = 0
+        for c in self.pinned_cols:
+            w = col_widths[c]
+            if used_w + w + 1 > max_pinned_w and len(vis_pinned) > 0:
+                break
+            if max_pinned_w - used_w <= 1:
+                break
+            col_w = min(w, max_pinned_w - used_w - 1)
+            vis_pinned.append((c, col_w))
+            used_w += col_w + 1
+        return vis_pinned, used_w
+
+    def get_visible_data_rows(self):
+        if self.filter_col is None or self.filter_col < 0 or self.filter_col >= len(self.rows[0]):
+            return list(range(1, len(self.rows)))
+        return [
+            r for r in range(1, len(self.rows))
+            if str(self.rows[r][self.filter_col]) == self.filter_val
+        ]
+
+    def sync_cursor_to_visible_rows(self, vis_rows=None):
+        if vis_rows is None:
+            vis_rows = self.get_visible_data_rows()
+        if self.cur_row == 0:
+            return
+        if not vis_rows:
+            self.cur_row = 0
+            self.row_offset = 0
+            return
+        if self.cur_row not in vis_rows:
+            nxt = next((r for r in vis_rows if r > self.cur_row), None)
+            self.cur_row = nxt if nxt is not None else vis_rows[-1]
+
+    def clear_filter(self):
+        self.filter_col = None
+        self.filter_val = None
+
     def get_col_widths(self):
         num_cols = len(self.rows[0])
         widths = [self.min_col_width] * num_cols
-        sample_indices = [0] + list(range(max(1, self.row_offset - 10), min(len(self.rows), self.row_offset + 60)))
+        vis_rows = self.get_visible_data_rows()
+        sample_indices = [0] + vis_rows[max(0, self.row_offset - 10):self.row_offset + 60]
         for r_idx in sample_indices:
             row = self.rows[r_idx]
             for c_idx, val in enumerate(row):
-                w = min(max(len(str(val)) + 2, self.min_col_width), self.max_col_width)
+                extra = 0
+                if r_idx == 0:
+                    if c_idx in self.date_cols:
+                        extra += 4  # " [D]"
+                    if c_idx in self.pinned_cols:
+                        extra += 4  # " [P]"
+                w = min(max(len(str(val)) + extra + 2, self.min_col_width), self.max_col_width)
                 if w > widths[c_idx]:
                     widths[c_idx] = w
         return widths
 
     def adjust_viewport(self, max_y, max_x, col_widths, row_num_width):
-        usable_rows = max(1, max_y - 5)
-        if self.cur_row >= 1:
-            if self.cur_row < self.row_offset:
-                self.row_offset = self.cur_row
-            elif self.cur_row >= self.row_offset + usable_rows:
-                self.row_offset = self.cur_row - usable_rows + 1
+        usable_rows = self.get_usable_rows(max_y)
+        vis_rows = self.get_visible_data_rows()
+        self.sync_cursor_to_visible_rows(vis_rows)
+
+        if not vis_rows:
+            self.row_offset = 0
+        else:
+            self.row_offset = max(0, min(self.row_offset, len(vis_rows) - 1))
+            if self.cur_row >= 1 and self.cur_row in vis_rows:
+                pos = vis_rows.index(self.cur_row)
+                if pos < self.row_offset:
+                    self.row_offset = pos
+                elif pos >= self.row_offset + usable_rows:
+                    self.row_offset = pos - usable_rows + 1
+
+        scrollable_cols = self.get_scrollable_cols()
+        if not scrollable_cols:
+            self.col_offset = 0
+            return
+
+        if self.col_offset < 0:
+            self.col_offset = 0
+        elif self.col_offset >= len(scrollable_cols):
+            self.col_offset = len(scrollable_cols) - 1
 
         usable_width = max(10, max_x - row_num_width - 1)
-        if self.cur_col < self.col_offset:
-            self.col_offset = self.cur_col
-        else:
-            while self.col_offset < self.cur_col:
-                span_width = sum(col_widths[c] + 1 for c in range(self.col_offset, self.cur_col + 1))
-                if span_width > usable_width:
-                    self.col_offset += 1
-                else:
-                    break
+        _, pinned_used_w = self.compute_pinned_layout(usable_width, col_widths, has_scrollable=True)
+        scroll_avail = max(4, usable_width - pinned_used_w)
+
+        if self.cur_col in scrollable_cols:
+            cur_s_idx = scrollable_cols.index(self.cur_col)
+            if cur_s_idx < self.col_offset:
+                self.col_offset = cur_s_idx
+            else:
+                while self.col_offset < cur_s_idx:
+                    span_width = sum(
+                        col_widths[scrollable_cols[si]] + 1
+                        for si in range(self.col_offset, cur_s_idx + 1)
+                    )
+                    if span_width > scroll_avail:
+                        self.col_offset += 1
+                    else:
+                        break
 
     def format_cell(self, text, width):
+        if width <= 0:
+            return ""
         text = str(text).replace('\n', ' ').replace('\r', '')
+        if width == 1:
+            return text[:1].ljust(1)
         if len(text) > width - 1:
-            return text[:width - 2] + "…"
+            return (text[:width - 2] + "…").ljust(width)
         return text.ljust(width)
 
     def draw(self):
@@ -444,24 +606,48 @@ class TableEditor:
         self.adjust_viewport(max_y, max_x, col_widths, row_num_width)
 
         # 1. Top Title Bar
+        vis_rows = self.get_visible_data_rows()
         mod_str = " [Modified]" if self.dirty else ""
         delim_name = "TSV" if self.delim == '\t' else "CSV"
         pos_label = "HEADER" if self.cur_row == 0 else f"Row {self.cur_row}/{len(self.rows)-1}"
-        title = f" tableedit | {os.path.basename(self.filepath)} ({delim_name}){mod_str} | {pos_label}, Col {self.cur_col+1}/{len(self.rows[0])} "
+        color_tag = f" | Color: {self.rows[0][self.color_col]}" if self.color_col is not None else ""
+        filter_tag = ""
+        if self.filter_col is not None:
+            fval_disp = self.filter_val if self.filter_val != "" else "(empty)"
+            filter_tag = f" | Filter: {self.rows[0][self.filter_col]}={fval_disp} ({len(vis_rows)}/{len(self.rows)-1})"
+        pin_tag = f" | Pin: {len(self.pinned_cols)}" if self.pinned_cols else ""
+        title = (
+            f" tableedit | {os.path.basename(self.filepath)} ({delim_name}){mod_str}"
+            f" | {pos_label}, Col {self.cur_col+1}/{len(self.rows[0])}{color_tag}{filter_tag}{pin_tag} "
+        )
         self.stdscr.attron(curses.color_pair(3) | curses.A_BOLD)
         self.stdscr.addstr(0, 0, title[:max_x - 1].ljust(max_x - 1))
         self.stdscr.attroff(curses.color_pair(3) | curses.A_BOLD)
 
-        # Determine visible columns
+        # Determine visible columns (pinned + scrollable)
         usable_width = max_x - row_num_width - 1
-        vis_cols = []
-        used_w = 0
-        for c in range(self.col_offset, len(self.rows[0])):
+        scrollable_cols = self.get_scrollable_cols()
+        vis_pinned, pinned_used_w = self.compute_pinned_layout(
+            usable_width, col_widths, has_scrollable=bool(scrollable_cols)
+        )
+        vis_scroll = []
+        used_w = pinned_used_w
+        for c in scrollable_cols[self.col_offset:]:
             w = col_widths[c]
-            if used_w + w + 1 > usable_width and len(vis_cols) > 0:
+            if used_w + w + 1 > usable_width and len(vis_scroll) > 0:
                 break
-            vis_cols.append((c, min(w, usable_width - used_w - 1)))
-            used_w += w + 1
+            col_w = min(w, usable_width - used_w - 1)
+            if col_w <= 0:
+                break
+            vis_scroll.append((c, col_w))
+            used_w += col_w + 1
+
+        vis_entries = []
+        for idx, (c_idx, w) in enumerate(vis_pinned):
+            sep = "║" if idx == len(vis_pinned) - 1 else "│"
+            vis_entries.append((c_idx, w, sep, True))
+        for c_idx, w in vis_scroll:
+            vis_entries.append((c_idx, w, "│", False))
 
         # 2. Frozen Header Row (Row 0 of self.rows)
         self.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
@@ -469,30 +655,32 @@ class TableEditor:
         self.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
 
         x_pos = row_num_width + 1
-        for c_idx, w in vis_cols:
+        for c_idx, w, sep, is_pinned in vis_entries:
             if self.cur_row == 0 and self.cur_col == c_idx:
                 base_attr = curses.color_pair(2) | curses.A_BOLD
             else:
                 base_attr = curses.color_pair(1) | curses.A_BOLD
 
             is_date_col = c_idx in self.date_cols
-            marker = " [D]" if is_date_col else ""
-            # Reserve room for the marker so names + marker fit within the column
-            name_width = max(1, w - len(marker))
+            pin_marker = " [P]" if is_pinned else ""
+            date_marker = " [D]" if is_date_col else ""
+            # Reserve room for markers so header name + markers fit cleanly within width w
+            name_width = max(1, w - len(pin_marker) - len(date_marker))
             name_str = self.format_cell(self.rows[0][c_idx], name_width)
 
             try:
-                # Header name in the normal (cyan/green) header color
                 self.stdscr.addstr(1, x_pos, name_str, base_attr)
                 drawn = len(name_str)
-                if is_date_col:
-                    # [D] marker in red, so it reads against a dark terminal
-                    self.stdscr.addstr(1, x_pos + drawn, marker, curses.color_pair(7) | curses.A_BOLD)
-                    drawn += len(marker)
-                # Pad out any remaining cell width in the base color
+                if pin_marker and drawn + len(pin_marker) <= w:
+                    self.stdscr.addstr(1, x_pos + drawn, pin_marker, base_attr)
+                    drawn += len(pin_marker)
+                if date_marker and drawn + len(date_marker) <= w:
+                    self.stdscr.addstr(1, x_pos + drawn, date_marker, curses.color_pair(7) | curses.A_BOLD)
+                    drawn += len(date_marker)
                 if drawn < w:
                     self.stdscr.addstr(1, x_pos + drawn, " " * (w - drawn), base_attr)
-                self.stdscr.addstr(1, x_pos + w, "│", curses.color_pair(1))
+                sep_attr = (curses.color_pair(1) | curses.A_BOLD) if sep == "║" else curses.color_pair(1)
+                self.stdscr.addstr(1, x_pos + w, sep, sep_attr)
             except curses.error:
                 pass
             x_pos += w + 1
@@ -505,35 +693,117 @@ class TableEditor:
             pass
 
         # 4. Data Rows
-        usable_rows = max_y - 5
+        cat_map = self.build_category_map()
+        usable_rows = self.get_usable_rows(max_y)
+        if self.filter_col is not None and not vis_rows:
+            fcol_name = self.rows[0][self.filter_col]
+            fval_disp = self.filter_val if self.filter_val != "" else "(empty)"
+            msg = f" (No rows match filter '{fcol_name} == {fval_disp}'. Press G to clear.)"
+            try:
+                self.stdscr.addstr(3, 0, msg[:max_x - 1], curses.A_DIM)
+            except curses.error:
+                pass
         for i in range(usable_rows):
-            r_idx = self.row_offset + i
+            v_idx = self.row_offset + i
             screen_y = 3 + i
-            if r_idx >= len(self.rows):
+            if v_idx >= len(vis_rows):
                 break
+            r_idx = vis_rows[v_idx]
+
+            if self.color_col is not None and cat_map:
+                cat_val = str(self.rows[r_idx][self.color_col])
+                row_attr = cat_map.get(cat_val, curses.A_NORMAL)
+                r_num_attr = row_attr
+            else:
+                row_attr = curses.A_NORMAL
+                r_num_attr = curses.color_pair(5)
 
             r_num_str = f"{r_idx} ".rjust(row_num_width) + "│"
             try:
-                self.stdscr.addstr(screen_y, 0, r_num_str, curses.color_pair(5))
+                self.stdscr.addstr(screen_y, 0, r_num_str, r_num_attr)
             except curses.error:
                 pass
 
             x_pos = row_num_width + 1
-            for c_idx, w in vis_cols:
+            for c_idx, w, sep, _ in vis_entries:
                 cell_str = self.format_cell(self.rows[r_idx][c_idx], w)
                 is_selected = (r_idx == self.cur_row and c_idx == self.cur_col)
-                attr = (curses.color_pair(2) | curses.A_BOLD) if is_selected else curses.A_NORMAL
+                attr = (curses.color_pair(2) | curses.A_BOLD) if is_selected else row_attr
+                if sep == "║":
+                    sep_attr = curses.color_pair(5) | curses.A_BOLD
+                elif self.color_col is not None and cat_map:
+                    sep_attr = row_attr
+                else:
+                    sep_attr = curses.color_pair(5)
                 try:
                     self.stdscr.addstr(screen_y, x_pos, cell_str, attr)
-                    self.stdscr.addstr(screen_y, x_pos + len(cell_str), "│", curses.color_pair(5))
+                    self.stdscr.addstr(screen_y, x_pos + len(cell_str), sep, sep_attr)
                 except curses.error:
                     pass
                 x_pos += w + 1
 
+        # 4b. Category Legend Bar (max_y - 3, shown only when coloring is active)
+        if self.color_col is not None:
+            legend_y = max_y - 3
+            col_name = str(self.rows[0][self.color_col])
+            cur_cat = str(self.rows[self.cur_row][self.color_col]) if self.cur_row >= 1 else None
+            prefix = f" Color[{col_name}]: "
+            try:
+                self.stdscr.addstr(legend_y, 0, " " * (max_x - 1), curses.A_NORMAL)
+                self.stdscr.addstr(legend_y, 0, prefix[:max_x - 1], curses.A_BOLD)
+            except curses.error:
+                pass
+
+            x_pos = len(prefix)
+            max_end = max_x - 1
+            cats = list(cat_map.items())
+            # Ensure the active row's category chip appears first if the full legend overflows
+            if cur_cat is not None and cur_cat in cat_map:
+                total_needed = sum(len(k if k != "" else "(empty)") + 3 for k, _ in cats)
+                if x_pos + total_needed > max_end:
+                    cats = [(cur_cat, cat_map[cur_cat])] + [(k, v) for k, v in cats if k != cur_cat]
+
+            shown = 0
+            for idx, (cat_val, cat_attr) in enumerate(cats):
+                label = cat_val if cat_val != "" else "(empty)"
+                chip = f" {label} "
+                remaining = len(cats) - (idx + 1)
+                reserve_more = len(f"+{remaining} more") + 1 if remaining > 0 else 0
+                if x_pos + len(chip) + reserve_more > max_end:
+                    if shown == 0 and max_end - x_pos > 4:
+                        trunc_chip = f" {label[:max(1, max_end - x_pos - 4)]}… "
+                        try:
+                            self.stdscr.addstr(legend_y, x_pos, trunc_chip, cat_attr | curses.A_BOLD)
+                        except curses.error:
+                            pass
+                        x_pos += len(trunc_chip) + 1
+                        shown += 1
+                    break
+                chip_attr = (cat_attr | curses.A_BOLD) if cat_val == cur_cat else cat_attr
+                try:
+                    self.stdscr.addstr(legend_y, x_pos, chip, chip_attr)
+                except curses.error:
+                    pass
+                x_pos += len(chip) + 1
+                shown += 1
+
+            leftover = len(cats) - shown
+            if leftover > 0 and x_pos < max_end:
+                more_str = f"+{leftover} more"
+                try:
+                    self.stdscr.addstr(legend_y, x_pos, more_str[:max_end - x_pos], curses.A_DIM)
+                except curses.error:
+                    pass
+
         # 5. Status / Full Cell Preview Line (max_y - 2)
         cur_val = self.rows[self.cur_row][self.cur_col]
         date_flag = " (date col)" if self.cur_col in self.date_cols else ""
-        status_text = f" {self.status_msg}   [Cell: {repr(cur_val)}{date_flag}]"
+        cat_status = ""
+        if self.color_col is not None and self.cur_row >= 1:
+            cat_col_name = self.rows[0][self.color_col]
+            cat_row_val = self.rows[self.cur_row][self.color_col]
+            cat_status = f"   [{cat_col_name}={cat_row_val}]"
+        status_text = f" {self.status_msg}{cat_status}   [Cell: {repr(cur_val)}{date_flag}]"
         try:
             self.stdscr.attron(curses.color_pair(3))
             self.stdscr.addstr(max_y - 2, 0, status_text[:max_x - 1].ljust(max_x - 1))
@@ -544,6 +814,11 @@ class TableEditor:
         # 6. Nano-Style Shortcut Bar (max_y - 1)
         shortcuts = [
             ("Enter/e", "Edit"),
+            ("c/C", "Color"),
+            ("g/G", "Filter"),
+            ("p/P", "Pin"),
+            ("v", "Row"),
+            ("?", "Help"),
             ("t", "TrimWS"),
             ("h", "CleanHdr"),
             ("^O/s", "SaveAs"),
@@ -723,15 +998,16 @@ class TableEditor:
             self.search_query = q
 
         q_lower = self.search_query.lower()
-        total_rows = len(self.rows)
+        vis_all = [0] + self.get_visible_data_rows()
         total_cols = len(self.rows[0])
 
-        start_idx = self.cur_row * total_cols + self.cur_col + 1
-        total_cells = total_rows * total_cols
+        cur_v_pos = vis_all.index(self.cur_row) if self.cur_row in vis_all else 0
+        start_idx = cur_v_pos * total_cols + self.cur_col + 1
+        total_cells = len(vis_all) * total_cols
 
         for offset in range(total_cells):
             idx = (start_idx + offset) % total_cells
-            r = idx // total_cols
+            r = vis_all[idx // total_cols]
             c = idx % total_cols
             if q_lower in str(self.rows[r][c]).lower():
                 self.cur_row, self.cur_col = r, c
@@ -740,6 +1016,279 @@ class TableEditor:
 
         self.status_msg = f"'{self.search_query}' not found."
 
+    def prompt_color_column(self):
+        default_name = self.rows[0][self.cur_col]
+        raw = self.prompt_input("Color rows by column (name/# or 'off' to reset)", default_name)
+        if raw is None:
+            self.status_msg = "Color selection cancelled."
+            return
+        resolved = self.resolve_column(raw)
+        if resolved == 'CLEAR':
+            self.color_col = None
+            self.status_msg = "Row category coloring reset to standard."
+        elif resolved is None:
+            self.status_msg = f"Column '{raw}' not found."
+        else:
+            self.color_col = resolved
+            n_cats = len(self.build_category_map())
+            col_name = self.rows[0][resolved]
+            self.status_msg = f"Coloring rows by '{col_name}' ({n_cats} categories). Press C to reset."
+
+    def toggle_quick_color(self):
+        if self.color_col is not None:
+            self.color_col = None
+            self.status_msg = "Row category coloring reset to standard."
+        else:
+            self.color_col = self.cur_col
+            n_cats = len(self.build_category_map())
+            col_name = self.rows[0][self.cur_col]
+            self.status_msg = f"Coloring rows by '{col_name}' ({n_cats} categories). Press C to reset."
+
+    def toggle_pin_current_column(self):
+        col_name = self.rows[0][self.cur_col]
+        if self.cur_col in self.pinned_cols:
+            self.pinned_cols.remove(self.cur_col)
+            self.status_msg = f"Unpinned column '{col_name}'."
+        else:
+            if len(self.rows[0]) > 1 and len(self.pinned_cols) >= len(self.rows[0]) - 1:
+                self.status_msg = "Cannot pin every column; leave at least one scrollable column."
+                return
+            self.pinned_cols.append(self.cur_col)
+            self.status_msg = f"Pinned column '{col_name}' on left. Press P to clear pins."
+
+    def view_current_row(self):
+        num_cols = len(self.rows[0])
+        cat_map = self.build_category_map()
+        row_scroll = 0
+        if self.cur_col > 2:
+            row_scroll = self.cur_col - 2
+
+        while True:
+            self.stdscr.erase()
+            max_y, max_x = self.stdscr.getmaxyx()
+            usable = max(1, max_y - 3)
+            if self.cur_row == 0:
+                title = " Row Inspector | HEADER ROW "
+            else:
+                title = f" Row Inspector | Row {self.cur_row}/{len(self.rows)-1} "
+                if self.color_col is not None:
+                    title += f"| {self.rows[0][self.color_col]}={self.rows[self.cur_row][self.color_col]} "
+            try:
+                self.stdscr.attron(curses.color_pair(3) | curses.A_BOLD)
+                self.stdscr.addstr(0, 0, title[:max_x - 1].ljust(max_x - 1))
+                self.stdscr.attroff(curses.color_pair(3) | curses.A_BOLD)
+            except curses.error:
+                pass
+
+            if self.cur_row >= 1 and self.color_col is not None and cat_map:
+                cat_val = str(self.rows[self.cur_row][self.color_col])
+                chip_attr = cat_map.get(cat_val, curses.A_NORMAL) | curses.A_BOLD
+                chip_label = f" {cat_val if cat_val != '' else '(empty)'} "
+                if len(title) + len(chip_label) + 1 < max_x:
+                    try:
+                        self.stdscr.addstr(0, len(title), chip_label, chip_attr)
+                    except curses.error:
+                        pass
+
+            row_scroll = max(0, min(row_scroll, max(0, num_cols - usable)))
+            col_name_w = min(28, max(len(str(h)) for h in self.rows[0]) + 10)
+            for i in range(usable):
+                c_idx = row_scroll + i
+                if c_idx >= num_cols:
+                    break
+                y = 1 + i
+                tags = []
+                if c_idx == self.color_col:
+                    tags.append("COLOR")
+                if c_idx in self.pinned_cols:
+                    tags.append("PIN")
+                if c_idx in self.date_cols:
+                    tags.append("DATE")
+                tag_str = f" [{'/'.join(tags)}]" if tags else ""
+                key_label = f" {c_idx + 1:>2}. {self.rows[0][c_idx]}{tag_str}"
+                val_str = str(self.rows[self.cur_row][c_idx]).replace('\n', ' ').replace('\r', '')
+                line = f"{key_label:<{col_name_w}} : {val_str}"
+                is_cur = (c_idx == self.cur_col)
+                attr = (curses.color_pair(2) | curses.A_BOLD) if is_cur else curses.A_NORMAL
+                try:
+                    self.stdscr.addstr(y, 0, line[:max_x - 1].ljust(max_x - 1), attr)
+                except curses.error:
+                    pass
+
+            footer = " Up/Down/PgUp/PgDn: Scroll | Esc/q/v/Enter: Close inspector "
+            try:
+                self.stdscr.attron(curses.color_pair(3))
+                self.stdscr.addstr(max_y - 1, 0, footer[:max_x - 1].ljust(max_x - 1))
+                self.stdscr.attroff(curses.color_pair(3))
+            except curses.error:
+                pass
+
+            self.stdscr.refresh()
+            k = self.stdscr.getch()
+            if k in (27, ord('q'), ord('Q'), ord('v'), ord('V'), 10, 13, curses.KEY_ENTER):
+                break
+            elif k == curses.KEY_UP:
+                row_scroll = max(0, row_scroll - 1)
+            elif k == curses.KEY_DOWN:
+                row_scroll = min(max(0, num_cols - usable), row_scroll + 1)
+            elif k == curses.KEY_PPAGE:
+                row_scroll = max(0, row_scroll - usable)
+            elif k == curses.KEY_NPAGE:
+                row_scroll = min(max(0, num_cols - usable), row_scroll + usable)
+            elif k == curses.KEY_HOME:
+                row_scroll = 0
+            elif k == curses.KEY_END:
+                row_scroll = max(0, num_cols - usable)
+
+    def prompt_filter(self):
+        default_col_idx = self.color_col if self.color_col is not None else self.cur_col
+        default_name = self.rows[0][default_col_idx]
+        raw_col = self.prompt_input("Filter by column (name/# or 'off' to clear)", default_name)
+        if raw_col is None:
+            self.status_msg = "Filter cancelled."
+            return
+        resolved = self.resolve_column(raw_col)
+        if resolved == 'CLEAR':
+            self.clear_filter()
+            self.status_msg = f"Filter cleared (showing all {len(self.rows)-1} rows)."
+            return
+        if resolved is None:
+            self.status_msg = f"Column '{raw_col}' not found."
+            return
+
+        col_name = self.rows[0][resolved]
+        unique_vals = []
+        seen = set()
+        for r_idx in range(1, len(self.rows)):
+            v = str(self.rows[r_idx][resolved])
+            if v not in seen:
+                seen.add(v)
+                unique_vals.append(v)
+
+        hint_items = [v if v != "" else "(empty)" for v in unique_vals[:4]]
+        hint_suffix = ", …" if len(unique_vals) > 4 else ""
+        hint = f" (e.g. {', '.join(hint_items)}{hint_suffix})" if hint_items else ""
+
+        default_val = str(self.rows[self.cur_row][resolved]) if self.cur_row >= 1 else (unique_vals[0] if unique_vals else "")
+        raw_val = self.prompt_input(f"Filter '{col_name}' == value{hint}", default_val)
+        if raw_val is None:
+            self.status_msg = "Filter cancelled."
+            return
+
+        if raw_val in seen:
+            matched_val = raw_val
+        else:
+            ci_match = next((v for v in unique_vals if v.lower() == raw_val.lower()), None)
+            matched_val = ci_match if ci_match is not None else raw_val
+
+        self.filter_col = resolved
+        self.filter_val = matched_val
+        self.row_offset = 0
+        vis_rows = self.get_visible_data_rows()
+        self.sync_cursor_to_visible_rows(vis_rows)
+        val_disp = matched_val if matched_val != "" else "(empty)"
+        self.status_msg = (
+            f"Filtered '{col_name} == {val_disp}' ({len(vis_rows)}/{len(self.rows)-1} rows). Press G to clear."
+        )
+
+    def toggle_quick_filter(self):
+        if self.filter_col is not None:
+            self.clear_filter()
+            self.status_msg = f"Filter cleared (showing all {len(self.rows)-1} rows)."
+        elif self.cur_row == 0:
+            self.status_msg = "Move to a data row to quick-filter with G, or press g to choose."
+        else:
+            self.filter_col = self.cur_col
+            self.filter_val = str(self.rows[self.cur_row][self.cur_col])
+            self.row_offset = 0
+            vis_rows = self.get_visible_data_rows()
+            self.sync_cursor_to_visible_rows(vis_rows)
+            col_name = self.rows[0][self.filter_col]
+            val_disp = self.filter_val if self.filter_val != "" else "(empty)"
+            self.status_msg = (
+                f"Filtered '{col_name} == {val_disp}' ({len(vis_rows)}/{len(self.rows)-1} rows). Press G to clear."
+            )
+
+    def show_help(self):
+        lines = [
+            "NAVIGATION",
+            "  Arrows / Tab / Shift+Tab  Move cell (follows pinned + scrolled order)",
+            "  PgUp / PgDn               Page through visible rows",
+            "  Home / End                First / last column",
+            "",
+            "WIDE-TABLE VIEWS (non-destructive; full file is always saved)",
+            "  c                         Color rows by column (name/#, or 'off' to reset)",
+            "  C                         Quick-toggle coloring on current column / reset",
+            "  g                         Filter rows by column == value ('off' to clear)",
+            "  G                         Quick-filter by current cell value / clear filter",
+            "  p / P                     Pin or unpin current column / clear all pins",
+            "  v / V                     Open full-row inspector (untruncated values)",
+            "",
+            "EDITING & CLEANING",
+            "  Enter / e                 Edit current cell",
+            "  Ctrl+U                    Clear current cell",
+            "  Ctrl+R                    Insert row below (inherits active filter value)",
+            "  Ctrl+K                    Delete current row",
+            "  Ctrl+T                    Insert column to the right",
+            "  Ctrl+D                    Delete current column",
+            "  t / Ctrl+L                Trim leading/trailing whitespace in all cells",
+            "  h                         R-clean headers (or replace spaces in all cells)",
+            "",
+            "SEARCH, FILE & HELP",
+            "  Ctrl+W / f                Find text (visible rows only)",
+            "  Ctrl+N / n                Find next match",
+            "  Ctrl+S / S                Quick save (overwrite current file)",
+            "  Ctrl+O / s                Save as...",
+            "  ?                         Show this help",
+            "  Ctrl+X / Ctrl+C / q       Quit (prompts if modified)",
+        ]
+        scroll = 0
+        while True:
+            self.stdscr.erase()
+            max_y, max_x = self.stdscr.getmaxyx()
+            usable = max(1, max_y - 2)
+            scroll = max(0, min(scroll, max(0, len(lines) - usable)))
+            title = " tableedit Help "
+            try:
+                self.stdscr.attron(curses.color_pair(3) | curses.A_BOLD)
+                self.stdscr.addstr(0, 0, title[:max_x - 1].ljust(max_x - 1))
+                self.stdscr.attroff(curses.color_pair(3) | curses.A_BOLD)
+            except curses.error:
+                pass
+            for i in range(usable):
+                idx = scroll + i
+                if idx >= len(lines):
+                    break
+                text = lines[idx]
+                attr = curses.A_BOLD if (text and not text.startswith(" ")) else curses.A_NORMAL
+                try:
+                    self.stdscr.addstr(1 + i, 0, text[:max_x - 1], attr)
+                except curses.error:
+                    pass
+            footer = " Up/Down/PgUp/PgDn: Scroll | Esc/q/?/Enter: Close help "
+            try:
+                self.stdscr.attron(curses.color_pair(3))
+                self.stdscr.addstr(max_y - 1, 0, footer[:max_x - 1].ljust(max_x - 1))
+                self.stdscr.attroff(curses.color_pair(3))
+            except curses.error:
+                pass
+            self.stdscr.refresh()
+            k = self.stdscr.getch()
+            if k in (27, ord('q'), ord('Q'), ord('?'), 10, 13, curses.KEY_ENTER):
+                break
+            elif k == curses.KEY_UP:
+                scroll = max(0, scroll - 1)
+            elif k == curses.KEY_DOWN:
+                scroll = min(max(0, len(lines) - usable), scroll + 1)
+            elif k == curses.KEY_PPAGE:
+                scroll = max(0, scroll - usable)
+            elif k == curses.KEY_NPAGE:
+                scroll = min(max(0, len(lines) - usable), scroll + usable)
+            elif k == curses.KEY_HOME:
+                scroll = 0
+            elif k == curses.KEY_END:
+                scroll = max(0, len(lines) - usable)
+
     def run(self):
         while True:
             self.draw()
@@ -747,34 +1296,83 @@ class TableEditor:
 
             # Navigation
             if ch == curses.KEY_UP:
-                if self.cur_row > 0:
-                    self.cur_row -= 1
+                vis_all = [0] + self.get_visible_data_rows()
+                if self.cur_row in vis_all:
+                    pos = vis_all.index(self.cur_row)
+                    if pos > 0:
+                        self.cur_row = vis_all[pos - 1]
+                else:
+                    self.sync_cursor_to_visible_rows()
             elif ch == curses.KEY_DOWN:
-                if self.cur_row < len(self.rows) - 1:
-                    self.cur_row += 1
-            elif ch == curses.KEY_LEFT:
-                if self.cur_col > 0:
-                    self.cur_col -= 1
+                vis_all = [0] + self.get_visible_data_rows()
+                if self.cur_row in vis_all:
+                    pos = vis_all.index(self.cur_row)
+                    if pos < len(vis_all) - 1:
+                        self.cur_row = vis_all[pos + 1]
+                else:
+                    self.sync_cursor_to_visible_rows()
+            elif ch == curses.KEY_LEFT or ch == curses.KEY_BTAB:
+                order = self.get_display_col_order()
+                pos = order.index(self.cur_col)
+                if pos > 0:
+                    self.cur_col = order[pos - 1]
             elif ch == curses.KEY_RIGHT or ch == 9:
-                if self.cur_col < len(self.rows[0]) - 1:
-                    self.cur_col += 1
-            elif ch == curses.KEY_BTAB:
-                if self.cur_col > 0:
-                    self.cur_col -= 1
+                order = self.get_display_col_order()
+                pos = order.index(self.cur_col)
+                if pos < len(order) - 1:
+                    self.cur_col = order[pos + 1]
             elif ch == curses.KEY_PPAGE:
                 max_y, _ = self.stdscr.getmaxyx()
-                self.cur_row = max(1, self.cur_row - (max_y - 5))
+                vis_rows = self.get_visible_data_rows()
+                if vis_rows:
+                    step = self.get_usable_rows(max_y)
+                    pos = vis_rows.index(self.cur_row) if self.cur_row in vis_rows else 0
+                    self.cur_row = vis_rows[max(0, pos - step)]
             elif ch == curses.KEY_NPAGE:
                 max_y, _ = self.stdscr.getmaxyx()
-                self.cur_row = min(len(self.rows) - 1, self.cur_row + (max_y - 5))
+                vis_rows = self.get_visible_data_rows()
+                if vis_rows:
+                    step = self.get_usable_rows(max_y)
+                    pos = vis_rows.index(self.cur_row) if self.cur_row in vis_rows else -1
+                    self.cur_row = vis_rows[min(len(vis_rows) - 1, pos + step)]
             elif ch == curses.KEY_HOME:
-                self.cur_col = 0
+                self.cur_col = self.get_display_col_order()[0]
             elif ch == curses.KEY_END:
-                self.cur_col = len(self.rows[0]) - 1
+                self.cur_col = self.get_display_col_order()[-1]
 
             # Edit Cell (Enter or 'e')
             elif ch in (10, 13, curses.KEY_ENTER, ord('e'), ord('E')):
                 self.edit_current_cell()
+
+            # 'c': Choose column to color rows by | 'C': Quick toggle/reset coloring
+            elif ch == ord('c'):
+                self.prompt_color_column()
+            elif ch == ord('C'):
+                self.toggle_quick_color()
+
+            # 'g': Filter rows by column value | 'G': Quick-filter current cell / clear
+            elif ch == ord('g'):
+                self.prompt_filter()
+            elif ch == ord('G'):
+                self.toggle_quick_filter()
+
+            # '?': Help overlay
+            elif ch == ord('?'):
+                self.show_help()
+
+            # 'p': Pin/unpin current column | 'P': Clear all pinned columns
+            elif ch == ord('p'):
+                self.toggle_pin_current_column()
+            elif ch == ord('P'):
+                if self.pinned_cols:
+                    self.pinned_cols.clear()
+                    self.status_msg = "Cleared all pinned columns."
+                else:
+                    self.status_msg = "No columns are currently pinned."
+
+            # 'v' / 'V': Full-row inspector
+            elif ch in (ord('v'), ord('V')):
+                self.view_current_row()
 
             # 't' or Ctrl+L (12): Trim leading & trailing whitespace across entire table
             elif ch in (12, ord('t'), ord('T')):
@@ -804,7 +1402,10 @@ class TableEditor:
             elif ch == 18:
                 num_cols = len(self.rows[0])
                 insert_at = self.cur_row + 1
-                self.rows.insert(insert_at, [""] * num_cols)
+                new_row = [""] * num_cols
+                if self.filter_col is not None:
+                    new_row[self.filter_col] = self.filter_val
+                self.rows.insert(insert_at, new_row)
                 self.cur_row = insert_at
                 self.dirty = True
                 self.status_msg = f"Inserted new row at {insert_at}."
@@ -816,10 +1417,17 @@ class TableEditor:
                 if col_name is not None:
                     for r_idx, row in enumerate(self.rows):
                         row.insert(insert_col, col_name if r_idx == 0 else "")
-                    # Shift existing date-column indices to account for the insert
+                    # Shift existing date/pinned/color/filter column indices to account for the insert
                     self.date_cols = {
                         (c + 1 if c >= insert_col else c) for c in self.date_cols
                     }
+                    self.pinned_cols = [
+                        (c + 1 if c >= insert_col else c) for c in self.pinned_cols
+                    ]
+                    if self.color_col is not None and self.color_col >= insert_col:
+                        self.color_col += 1
+                    if self.filter_col is not None and self.filter_col >= insert_col:
+                        self.filter_col += 1
                     self.cur_col = insert_col
                     self.dirty = True
                     self.status_msg = f"Inserted column '{col_name}'."
@@ -839,11 +1447,23 @@ class TableEditor:
                         for row in self.rows:
                             if del_col < len(row):
                                 row.pop(del_col)
-                        # Drop the deleted column from date_cols and shift the rest down
+                        # Drop the deleted column from date_cols/pinned_cols/color_col/filter_col and shift the rest down
                         self.date_cols = {
                             (c - 1 if c > del_col else c)
                             for c in self.date_cols if c != del_col
                         }
+                        self.pinned_cols = [
+                            (c - 1 if c > del_col else c)
+                            for c in self.pinned_cols if c != del_col
+                        ]
+                        if self.color_col == del_col:
+                            self.color_col = None
+                        elif self.color_col is not None and self.color_col > del_col:
+                            self.color_col -= 1
+                        if self.filter_col == del_col:
+                            self.clear_filter()
+                        elif self.filter_col is not None and self.filter_col > del_col:
+                            self.filter_col -= 1
                         if self.cur_col >= len(self.rows[0]):
                             self.cur_col = len(self.rows[0]) - 1
                         self.dirty = True
@@ -857,12 +1477,14 @@ class TableEditor:
                     self.status_msg = "Cannot delete the frozen header row!"
                 elif len(self.rows) <= 2:
                     self.rows[1] = [""] * len(self.rows[0])
+                    self.sync_cursor_to_visible_rows()
                     self.dirty = True
                     self.status_msg = "Cleared last remaining data row."
                 else:
                     self.rows.pop(self.cur_row)
                     if self.cur_row >= len(self.rows):
                         self.cur_row = len(self.rows) - 1
+                    self.sync_cursor_to_visible_rows()
                     self.dirty = True
                     self.status_msg = "Row deleted."
 
@@ -893,6 +1515,20 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help'):
         print("Usage: tableedit <file.tsv|file.csv|file.xlsx>")
         print("A lightweight, nano-style terminal table editor for TSV, CSV, and XLSX files.")
+        print()
+        print("Keybindings (press '?' inside the editor for this reference):")
+        print("  Navigation        Arrows / Tab / Shift+Tab / PgUp / PgDn / Home / End")
+        print("  Edit cell         Enter / e      Clear cell: Ctrl+U")
+        print("  Row coloring      c (choose)     C (quick toggle / reset)")
+        print("  Row filter        g (choose)     G (quick-filter current cell / clear)")
+        print("  Pin columns       p (toggle)     P (clear all pins)")
+        print("  Row inspector     v / V          (view untruncated row fields)")
+        print("  Data cleaning     t / Ctrl+L (trim whitespace)   h (R-clean headers)")
+        print("  Rows & columns    Ctrl+R (+Row)  Ctrl+K (DelRow)  Ctrl+T (+Col)  Ctrl+D (DelCol)")
+        print("  Search            Ctrl+W / f (Find)   Ctrl+N / n (Find next)")
+        print("  Save & quit       Ctrl+S / S (Save)   Ctrl+O / s (SaveAs)   Ctrl+X / q (Quit)")
+        print()
+        print("Note: Coloring and filtering are view-only; saving always writes all rows.")
         sys.exit(0)
 
     filepath = sys.argv[1]
